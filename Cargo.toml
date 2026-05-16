@@ -1,0 +1,8 @@
+[package]
+name = "rust-voxlap-vxl"
+version = "0.1.0"
+edition = "2024"
+authors = ["MuffinTastic <contact@muffintastic.dev>"]
+
+[dependencies]
+smallvec = "1.15.1"
