@@ -246,3 +246,42 @@ enum VxlSet {
     ColorFunc,
     Color(VxlColor),
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+enum VxlDirection {
+    North = 0,
+    South,
+    West,
+    East,
+}
+
+impl VxlDirection {
+    const ARRAY: [VxlDirection; 4] = [
+        Self::North,
+        Self::South,
+        Self::West,
+        Self::East,
+    ];
+
+    fn from_offset(x: i32, y: i32) -> Option<Self> {
+        match (x, y) {
+            (0, -1) => Some(Self::North),
+            (0, 1) => Some(Self::South),
+            (-1, 0) => Some(Self::West),
+            (1, 0) => Some(Self::East),
+            _ => None
+        }
+    }
+}
+
+impl From<VxlDirection> for (i32, i32) {
+    fn from(value: VxlDirection) -> Self {
+        match value {
+            VxlDirection::North => (0, -1),
+            VxlDirection::South => (0, 1),
+            VxlDirection::West => (-1, 0),
+            VxlDirection::East => (1, 0),
+        }
+    }
+}

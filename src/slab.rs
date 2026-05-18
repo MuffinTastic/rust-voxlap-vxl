@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use crate::{MAX_VERTICAL_STACK, MAXZDIM, VSID, compiled::VxlCompiledRLE};
+use crate::{MAX_VERTICAL_STACK, MAXZDIM, VSID, VxlDirection, compiled::VxlCompiledRLE};
 
 pub type VxlSlabNeighbors<'c> = [(i32, i32, Option<&'c VxlSlabColumn>); 4];
 
@@ -127,16 +127,10 @@ impl<'c> VxlSlabCacheCtx<'c> {
                 continue;
             }
 
-            // We're going to compile this column, make sure its neighbors are loaded
+            // We're going to recompile this column, make sure its neighbors are loaded
 
-            #[rustfmt::skip]
-            const OFFSETS: [(i32, i32); 4] = [
-                         (-1, 0),
-                (0, -1),          (0, 1),
-                         ( 1, 0)
-            ];
-
-            for (x_offset, y_offset) in OFFSETS {
+            for dir in VxlDirection::ARRAY {
+                let (x_offset, y_offset) = dir.into();
                 let x = x + x_offset;
                 let y = self.current_y + y_offset;
 
@@ -150,23 +144,22 @@ impl<'c> VxlSlabCacheCtx<'c> {
                 .as_ref()
                 .expect("VxlSlabCacheCtx flush dirty column disappeared");
 
-            let neighbors = OFFSETS.map(|(x_offset, y_offset)| {
+            let neighbors = VxlDirection::ARRAY.map(|dir| {
+                let (x_offset, y_offset) = dir.into();
                 let x = x + x_offset;
                 let y = self.current_y + y_offset;
 
-                let neighbor = Self::get_index(self.current_y, x, y).map(|ni| {
+                Self::get_index(self.current_y, x, y).map(|ni| {
                     self.columns[ni]
                         .as_ref()
                         .expect("VxlSlabCacheCtx flush in-bounds neighbor unloaded")
-                });
-
-                (x_offset, y_offset, neighbor)
+                })
             });
 
             // Do it
 
             self.compiled
-                .compile_column(x, self.current_y, column, neighbors);
+                .recompile_column(x, self.current_y, column, neighbors);
         }
     }
 
@@ -268,6 +261,10 @@ impl VxlSlabColumn {
 
     fn mark_dirty(&mut self) {
         self.dirty = true;
+    }
+
+    pub fn slabs(&self) -> &[VxlSlab] {
+        &self.slabs
     }
 
     /// For use from VxlCompiledRLE, for quickly generating slabs from compiled RLE columns.
@@ -434,5 +431,5 @@ impl VxlSlabColumn {
 /// A single solid region in a column
 pub(crate) struct VxlSlab {
     pub start: u8,
-    pub end: u8, // half-open
+    pub end: u8, // exclusive
 }
