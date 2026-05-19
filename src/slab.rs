@@ -33,10 +33,16 @@ impl VxlSlabCache {
         y_range.start = y_range.start.max(0);
         y_range.end = y_range.end.min(VSID as i32);
 
+        let flush_x_range = i32::max(0, x_range.start - 1)..i32::min(VSID as i32, x_range.end + 1);
+        let support_x_range = i32::max(0, flush_x_range.start - 1)..i32::min(VSID as i32, flush_x_range.end + 1);
+
         let mut ctx = VxlSlabCacheCtx {
             columns: self.columns.as_mut_slice(),
             compiled,
-            x_range,
+            base_slot: 0,
+            edit_x_range: x_range,
+            flush_x_range,
+            support_x_range,
             current_y: y_range.start,
             y_range_end: y_range.end,
         };
@@ -47,98 +53,172 @@ impl VxlSlabCache {
     }
 }
 
+/// Example usage:
+/// 
+/// ```rust,ignore
+/// let edit_x_range = 0..32;
+/// let edit_y_range = 0..32;
+/// 
+/// let mut ctx = self.slab_cache.start_edits(&mut self.compiled, edit_x_range.clone(), edit_y_range.clone());
+///
+/// for y in edit_y_range {
+///     for x in edit_x_range.clone() {
+///         if let Some(column) = ctx.edit_column(x) {
+///             column.insert(VxlSlab {
+///                 start: 0,
+///                 end: 32,
+///             });
+///         }
+///     }
+///        
+///     ctx.advance_and_flush();
+/// }
+///    
+/// ctx.finish();
+/// ```
 pub(crate) struct VxlSlabCacheCtx<'c> {
     columns: &'c mut [Option<VxlSlabColumn>],
     compiled: &'c mut VxlCompiledRLE,
 
-    x_range: Range<i32>,
+    base_slot: usize,
+
+    edit_x_range: Range<i32>,
+    flush_x_range: Range<i32>,
+    support_x_range: Range<i32>,
 
     current_y: i32,
     y_range_end: i32,
 }
 
 impl<'c> VxlSlabCacheCtx<'c> {
-    fn get_index(base_y: i32, x: i32, y: i32) -> Option<usize> {
-        // ex: base = 16
-        //     y = 15 -> i = 0
-        //     y = 16 -> i = 1
-        //     y = 17 -> i = 2
+    const STALE_ROW: usize = 0;
+    const FLUSH_ROW: usize = 1;
+    const EDIT_ROW: usize = 2;
 
-        if x < 0 || y < 0 || x as usize >= VSID || y as usize >= VSID {
+    fn get_slot(base_slot: usize, slot: usize) -> usize {
+        assert!((0..3).contains(&slot));
+
+        (base_slot + slot) % 3
+    }
+
+    fn get_index_slot(base_slot: usize, x: i32, slot: usize) -> Option<usize> {
+        if !(0..VSID as i32).contains(&x) {
+            return None;
+        }
+
+        Some(x as usize * VxlSlabCache::WIDTH + Self::get_slot(base_slot, slot))
+    }
+
+    fn get_stale_y(base_y: i32) -> i32 {
+        base_y - 2
+    }
+
+    fn get_flush_y(base_y: i32) -> i32 {
+        base_y - 1
+    }
+
+    fn get_edit_y(base_y: i32) -> i32 {
+        base_y
+    }
+
+    fn get_index_y(base_slot: usize, base_y: i32, x: i32, y: i32) -> Option<usize> {
+        if !(0..VSID as i32).contains(&y) {
             return None;
         }
 
         let y_offset = y - base_y;
-        let y_wrapped = (y_offset + 1) as usize % VxlSlabCache::WIDTH;
-        Some(x as usize * VxlSlabCache::WIDTH + y_wrapped)
+        
+        if !(-2..=0).contains(&y_offset) {
+            return None;
+        }
+
+        let slot = (y_offset + 2) as usize;
+
+        Self::get_index_slot(base_slot, x, slot)
     }
 
     fn init(&mut self) {
-        for i in (self.x_range.start as usize * VxlSlabCache::WIDTH)
-            ..(self.x_range.end as usize * VxlSlabCache::WIDTH)
+        for i in (self.support_x_range.start as usize * VxlSlabCache::WIDTH)
+            ..(self.support_x_range.end as usize * VxlSlabCache::WIDTH)
         {
             self.columns[i] = None;
         }
     }
 
     fn reset_stale_row(&mut self) {
-        if self.current_y < 2 {
-            return;
-        }
-
-        for x in self.x_range.clone() {
-            if let Some(i) = Self::get_index(self.current_y, x, self.current_y - 1) {
+        for x in self.support_x_range.clone() {
+            if let Some(i) = Self::get_index_slot(self.base_slot, x, Self::STALE_ROW) {
                 self.columns[i] = None;
             }
         }
     }
 
-    fn populate_column(&mut self, x: i32, y: i32, mark_dirty: bool) {
-        if let Some(i) = Self::get_index(self.current_y, x, y) {
+    fn cache_column(&mut self, x: i32, y: i32, priority: VxlSlabColumnPriority) {
+        if let Some(i) = Self::get_index_y(self.base_slot, self.current_y, x, y) {
             // Valid index
 
-            if self.columns[i].is_none() {
+            if let Some(existing_column) = self.columns[i].as_mut() {
+                if priority > existing_column.priority() {
+                    // Column type is of higher priority (e.g. user edit is higher priority than support)
+                    existing_column.set_priority(priority);
+                }
+            } else {
                 // Unloaded, load it
 
                 // Init in-place
-                self.columns[i] = Some(VxlSlabColumn::new());
+                self.columns[i] = Some(VxlSlabColumn::new(priority));
                 let column = self.columns[i].as_mut().unwrap();
 
-                self.compiled.populate_slabs(x, self.current_y, column);
-
-                if mark_dirty {
-                    column.mark_dirty();
-                }
+                self.compiled.populate_slabs(x, y, column);
             }
         }
     }
 
-    fn flush_current_row(&mut self) {
-        for x in self.x_range.clone() {
-            let i = Self::get_index(self.current_y, x, self.current_y)
+    fn cache_neighbors(&mut self, x: i32, y: i32) {
+        let Some(i) = Self::get_index_y(self.base_slot, self.current_y, x, y) else {
+            return;
+        };
+
+        let column = self.columns[i]
+            .as_ref()
+            .expect("VxlSlabCacheCtx prepare_neighbors has no center");
+
+        let neighbor_priority = column.priority().decrease();
+
+        for dir in VxlDirection::ARRAY {
+            let (x_offset, y_offset) = dir.into();
+            let x = x + x_offset;
+            let y = y + y_offset;
+
+            self.cache_column(x, y, neighbor_priority);
+        }
+    }
+
+    fn flush(&mut self) {
+        let flush_y = Self::get_flush_y(self.current_y);
+
+        if !(0..VSID as i32).contains(&flush_y) {
+            return;
+        }
+
+        for flush_x in self.flush_x_range.clone() {
+            let i = Self::get_index_y(self.base_slot, self.current_y, flush_x, flush_y)
                 .expect("VxlSlabCacheCtx current row flush OOB");
 
-            let dirty = self.columns[i]
+            let should_flush = self.columns[i]
                 .as_ref()
-                .map(VxlSlabColumn::dirty)
+                .map(|c| c.priority() > VxlSlabColumnPriority::Support)
                 .unwrap_or(false);
 
-            if !dirty {
+            if !should_flush {
                 continue;
             }
 
             // We're going to recompile this column, make sure its neighbors are loaded
 
-            for dir in VxlDirection::ARRAY {
-                let (x_offset, y_offset) = dir.into();
-                let x = x + x_offset;
-                let y = self.current_y + y_offset;
+            self.cache_neighbors(flush_x, flush_y);
 
-                // DON'T mark these dirty - we don't want a cascade
-                self.populate_column(x, y, false);
-            }
-
-            // Edits are done, gather columns
+            // Gather columns
 
             let column = self.columns[i]
                 .as_ref()
@@ -146,10 +226,10 @@ impl<'c> VxlSlabCacheCtx<'c> {
 
             let neighbors = VxlDirection::ARRAY.map(|dir| {
                 let (x_offset, y_offset) = dir.into();
-                let x = x + x_offset;
-                let y = self.current_y + y_offset;
+                let neighbor_x = flush_x + x_offset;
+                let neighbor_y = flush_y + y_offset;
 
-                Self::get_index(self.current_y, x, y).map(|ni| {
+                Self::get_index_y(self.base_slot, self.current_y, neighbor_x, neighbor_y).map(|ni| {
                     self.columns[ni]
                         .as_ref()
                         .expect("VxlSlabCacheCtx flush in-bounds neighbor unloaded")
@@ -159,57 +239,56 @@ impl<'c> VxlSlabCacheCtx<'c> {
             // Do it
 
             self.compiled
-                .recompile_column(x, self.current_y, column, neighbors);
+                .recompile_column(flush_x, flush_y, column, neighbors);
+
+            // I don't think this is even necessary, rows only get flushed once and then the cache advances
+            // But just to be sure...
+            let column = self.columns[i].as_mut().expect("VxlSlabCacheCtx flush compiled column disappeared");
+            column.set_priority(VxlSlabColumnPriority::Support);
         }
     }
 
-    pub fn prepare_column_for_edit(&mut self, x: i32, y: i32) {
-        // Lazily cache the current column and its neighbors
-
-        #[rustfmt::skip]
-        // Sorted by X for best ordering
-        const OFFSETS: [(i32, i32); 5] = [
-                     (-1, 0),
-            (0, -1), ( 0, 0), (0, 1),
-                     ( 1, 0)
-        ];
-
-        for (offset_x, offset_y) in OFFSETS {
-            let x = x + offset_x;
-            let y = y + offset_y;
-
-            // Neighbors of edited columns get marked dirty too
-            self.populate_column(x, y, true);
+    pub fn edit_column(&mut self, x: i32) -> Option<&mut VxlSlabColumn> {
+        if !self.edit_x_range.contains(&x) {
+            return None;
         }
+
+        // Get i here for an early return
+        let i = Self::get_index_y(self.base_slot, self.current_y, x, self.current_y)?;
+
+        self.cache_column(x, self.current_y, VxlSlabColumnPriority::Edit);
+        
+        // Since the edit row is at the edge of the cache, one of the 4 neighbors won't be immediately loaded
+        // But this is okay, it'll get loaded as a neighbor as part of the flush
+        self.cache_neighbors(x, self.current_y);
+
+        self.columns[i].as_mut()
     }
 
-    pub fn advance_row(&mut self) {
-        debug_assert!(
-            self.current_y < self.y_range_end,
-            "VxlSlabCacheCtx tried to advance past end row"
-        );
-
+    /// *Always* call this after a row has been edited
+    /// 
+    /// See example code in VxlSlabCacheCtx doc.
+    pub fn advance_and_flush(&mut self) {
         // Compile
-        self.flush_current_row();
+        self.flush();
 
         // Clear stale data, now that we're done with it
         self.reset_stale_row();
 
         // Advance
         self.current_y += 1;
+        self.base_slot = (self.base_slot + 1) % 3;
     }
 
-    // Still an option because x might be OOB
-    pub fn edit_column(&mut self, x: i32) -> Option<&mut VxlSlabColumn> {
-        // Get i here for an early return
-        let i = Self::get_index(self.current_y, x, self.current_y)?;
 
-        self.prepare_column_for_edit(x, self.current_y);
-
-        self.columns[i].as_mut()
+    /// *Always* call this after edits are done.
+    /// 
+    /// See example code in VxlSlabCacheCtx doc.
+    pub fn finish(mut self) {
+        // Clear cache by advancing twice
+        self.advance_and_flush();
+        self.advance_and_flush();
     }
-
-    pub fn finish(self) {}
 }
 
 #[derive(Clone)]
@@ -217,54 +296,37 @@ impl<'c> VxlSlabCacheCtx<'c> {
 /// representing solidity information for a column of the vxl map
 pub(crate) struct VxlSlabColumn {
     len: usize,
-    dirty: bool,
+    priority: VxlSlabColumnPriority,
     slabs: [VxlSlab; MAX_VERTICAL_STACK],
 }
 
 impl VxlSlabColumn {
-    pub const TEST: usize = std::mem::size_of::<Option<VxlSlabColumn>>();
-
-    pub const FULL: VxlSlabColumn = {
-        const FULL_SLAB: VxlSlab = VxlSlab {
-            start: 0,
-            end: MAXZDIM as u8,
-        };
-        let slabs = [FULL_SLAB; _];
-
-        VxlSlabColumn {
-            len: 1,
-            dirty: false,
-            slabs,
-        }
-    };
-
-    fn new() -> VxlSlabColumn {
+    fn new(priority: VxlSlabColumnPriority) -> VxlSlabColumn {
         VxlSlabColumn {
             len: 0,
-            dirty: false,
+            priority,
             slabs: [Default::default(); _],
         }
     }
 
     fn reset(&mut self) {
         self.len = 0;
-        self.dirty = false;
     }
 
-    fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.len
     }
 
-    fn dirty(&self) -> bool {
-        self.dirty
-    }
-
-    fn mark_dirty(&mut self) {
-        self.dirty = true;
-    }
-
     pub fn slabs(&self) -> &[VxlSlab] {
-        &self.slabs
+        &self.slabs[..self.len]
+    }
+
+    fn priority(&self) -> VxlSlabColumnPriority {
+        self.priority
+    }
+
+    fn set_priority(&mut self, priority: VxlSlabColumnPriority) {
+        self.priority = priority;
     }
 
     /// For use from VxlCompiledRLE, for quickly generating slabs from compiled RLE columns.
@@ -427,7 +489,26 @@ impl VxlSlabColumn {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+enum VxlSlabColumnPriority {
+    // Sorted in order of priority
+    Support = 0, // read-only, clean
+    Neighbor,    // dirty
+    Edit,        // dirty
+}
+
+impl VxlSlabColumnPriority {
+    fn decrease(self) -> Self {
+        match self {
+            Self::Edit => Self::Neighbor,
+            Self::Neighbor => Self::Support,
+            Self::Support => unreachable!(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
 /// A single solid region in a column
 pub(crate) struct VxlSlab {
     pub start: u8,

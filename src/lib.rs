@@ -2,7 +2,7 @@ mod arena;
 mod compiled;
 mod slab;
 
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 
 use crate::{arena::VxlWord, compiled::VxlCompiledRLE, slab::{VxlSlab, VxlSlabCache}};
 
@@ -43,13 +43,13 @@ impl VxlMap {
         self.compiled.is_voxel_solid(x, y, z)
     }
 
-    /// Checks if any voxels are solid within the half-empty range [z0, z1)
-    fn any_voxel_solid(&self, x: i32, y: i32, z_range: Range<i32>) -> bool {
+    /// Checks if any voxels are solid within the inclusive range [z0, z1]
+    fn any_voxel_solid(&self, x: i32, y: i32, z_range: RangeInclusive<i32>) -> bool {
         self.compiled.any_voxel_solid(x, y, z_range)
     }
 
-    /// Checks if any voxels are empty within the half-empty z range [z0, z1)
-    fn any_voxel_empty(&self, x: i32, y: i32, z_range: Range<i32>) -> bool {
+    /// Checks if any voxels are empty within the inclusive z range [z0, z1]
+    fn any_voxel_empty(&self, x: i32, y: i32, z_range: RangeInclusive<i32>) -> bool {
         self.compiled.any_voxel_empty(x, y, z_range)
     }
 
@@ -80,7 +80,7 @@ impl VxlMap {
                 }
             }
 
-            ctx.advance_row();
+            ctx.advance_and_flush();
         }
 
         ctx.finish();
