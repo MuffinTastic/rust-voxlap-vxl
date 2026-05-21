@@ -17,7 +17,7 @@ pub struct VxlCompiledRLE {
 
 impl VxlCompiledRLE {
     // Initialize
-    pub fn new_flat_at_z(color_set: &VxlColorSet, z: i32) -> Self {
+    pub fn new_flat_at_z(z: i32, color_set: &VxlColorSet) -> Self {
         assert!((0..MAXZDIM as i32 - 1).contains(&z));
 
         let mut arena = VxlArena::new();
@@ -55,26 +55,33 @@ impl VxlCompiledRLE {
             "not enough data for a valid map"
         );
 
-        let mut arena = VxlArena::new();
-        let mut columns = unsafe { Box::<VxlCompiledColumns>::new_zeroed().assume_init() };
+        let arena = VxlArena::new();
+        let columns = unsafe { Box::<VxlCompiledColumns>::new_zeroed().assume_init() };
+        let mut map = Self { arena, columns };
+
+        map.clear_and_load_data(data);
+
+        map
+    }
+
+    pub fn clear_and_load_data(&mut self, data: &[u8]) {
+        self.arena.clear();
 
         // Copy data into the arena
-        let range = arena.populate_raw(data);
+        let range = self.arena.populate_raw(data);
 
         // Now we populate the columns
         // Get a reference to the column data
-        let data = arena.get(range);
+        let data = self.arena.get(range);
 
         let mut cursor = 0;
 
         // Walk through every column...
         for i in 0..VSID * VSID {
             let len = Self::get_column_len(&data[cursor..]);
-            columns[i] = (cursor..cursor + len).into();
+            self.columns[i] = (cursor..cursor + len).into();
             cursor += len;
         }
-
-        Self { arena, columns }
     }
 
     pub fn arena(&self) -> &VxlArena {

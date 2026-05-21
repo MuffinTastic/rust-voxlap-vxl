@@ -1,6 +1,9 @@
 mod arena;
 mod compiled;
+mod generator;
 mod slab;
+
+use std::io;
 
 use crate::{
     arena::VxlData,
@@ -31,8 +34,8 @@ pub struct VxlMap {
 }
 
 impl VxlMap {
-    pub fn new_flat_at_z(set: &VxlColorSet, z: i32) -> Self {
-        let compiled = VxlCompiledRLE::new_flat_at_z(set, z);
+    pub fn new_flat_at_z(z: i32, set: &VxlColorSet) -> Self {
+        let compiled = VxlCompiledRLE::new_flat_at_z(z, set);
         let slab_cache = VxlSlabCache::new();
 
         Self {
@@ -49,6 +52,39 @@ impl VxlMap {
             compiled,
             slab_cache,
         }
+    }
+
+    pub fn clear_and_load_data(&mut self, data: &[u8]) {
+        self.compiled.clear_and_load_data(data);
+    }
+
+    pub fn write_columns<W: io::Write>(&self, writer: &mut W) -> Result<(), io::Error> {
+        self.compiled.write_columns(writer)
+    }
+
+    pub fn write_column<W: io::Write>(
+        &self,
+        writer: &mut W,
+        x: i32,
+        y: i32,
+    ) -> Result<(), io::Error> {
+        self.compiled.write_column(writer, x, y)
+    }
+
+    pub fn used_bytes_count(&self) -> usize {
+        self.compiled.arena().used_bytes_count()
+    }
+
+    pub fn free_bytes_count(&self) -> usize {
+        self.compiled.arena().free_bytes_count()
+    }
+
+    pub fn write_column_index<W: io::Write>(
+        &self,
+        writer: &mut W,
+        i: usize,
+    ) -> Result<(), io::Error> {
+        self.compiled.write_column_index(writer, i)
     }
 
     /// Checks if a given voxel is solid.
@@ -76,6 +112,7 @@ impl VxlMap {
         self.compiled.get_voxel(x, y, z)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn set_rect(
         &mut self,
         x_start: i32,
