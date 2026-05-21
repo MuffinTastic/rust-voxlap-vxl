@@ -1,4 +1,4 @@
-use std::ops::Range;
+use std::{mem::MaybeUninit, ops::Range, slice};
 
 use bitvec::array::BitArray;
 
@@ -41,8 +41,8 @@ impl VxlArenaSpanRangePacked {
     }
 }
 
-pub type VxlWord = u32;
-const VXL_WORD_SIZE: usize = std::mem::size_of::<VxlWord>();
+pub type VxlData = u32;
+const VXL_WORD_SIZE: usize = std::mem::size_of::<VxlData>();
 
 // A value of 16 here with a VSID of 512 comes out to 16mb
 // It's unlikely that the arena will get saturated through normal use
@@ -50,12 +50,11 @@ const VXL_ARENA_WORDS_PER_COLUMN: usize = 16;
 const VXL_ARENA_WORDS: usize = VSID * VSID * VXL_ARENA_WORDS_PER_COLUMN;
 
 type VxlArenaBits = BitArray<[usize; bitvec::mem::elts::<usize>(VXL_ARENA_WORDS)]>;
-type VxlArenaData = [VxlWord; VXL_ARENA_WORDS];
-
-pub type VxlDataSlice = [VxlWord];
+type VxlArenaData = [MaybeUninit<VxlData>; VXL_ARENA_WORDS];
 
 pub struct VxlArena {
     /// Bit array representing word usage in the arena
+    /// Tracks whether data is actually valid, letting us safely transmute from MaybeUninit
     used: Box<VxlArenaBits>,
 
     /// Raw data for the arena
@@ -70,7 +69,8 @@ pub struct VxlArena {
 impl VxlArena {
     pub fn new() -> VxlArena {
         let used = unsafe { Box::<VxlArenaBits>::new_zeroed().assume_init() };
-        let data = unsafe { Box::<VxlArenaData>::new_zeroed().assume_init() };
+        // SAFETY: This is just saying the array exists, not that the data inside it is initialized
+        let data = unsafe { Box::<VxlArenaData>::new_uninit().assume_init() };
         let next_alloc_start = 0;
 
         Self {
@@ -80,16 +80,46 @@ impl VxlArena {
         }
     }
 
-    pub fn data(&self) -> &VxlArenaData {
+    pub fn raw_data(&self) -> &VxlArenaData {
         &self.data
     }
 
-    pub fn data_mut(&mut self) -> &mut VxlArenaData {
+    pub fn raw_data_mut(&mut self) -> &mut VxlArenaData {
         &mut self.data
     }
 
+    pub fn get(&self, span_range: VxlArenaSpanRange) -> &[VxlData] {
+        assert!(span_range.start < VXL_ARENA_WORDS && span_range.end <= VXL_ARENA_WORDS);
+        assert!(self.used[span_range.clone()].all());
+
+        // All bits are valid, return a slice
+
+        unsafe {
+            let len = span_range.end - span_range.start;
+            let ptr = self.data.as_ptr().add(span_range.start).cast::<VxlData>();
+            slice::from_raw_parts(ptr, len)
+        }
+    }
+
+    pub fn get_mut(&mut self, span_range: VxlArenaSpanRange) -> &mut [VxlData] {
+        assert!(span_range.start < VXL_ARENA_WORDS && span_range.end <= VXL_ARENA_WORDS);
+        assert!(self.used[span_range.clone()].all());
+
+        // All bits are valid, return a mutable slice
+
+        unsafe {
+            let len = span_range.end - span_range.start;
+            let ptr = self
+                .data
+                .as_mut_ptr()
+                .add(span_range.start)
+                .cast::<VxlData>();
+            slice::from_raw_parts_mut(ptr, len)
+        }
+    }
+
     /// Finds an open spot in the arena, copies the span to that spot and returns where it lives
-    pub fn alloc(&mut self, span_data: &VxlDataSlice) -> VxlArenaSpanRange {
+    pub fn alloc(&mut self, span_data: &[VxlData]) -> VxlArenaSpanRange {
         let span_len = span_data.len();
         debug_assert!(span_len > 0, "attempted to add 0-length span");
 
@@ -167,7 +197,7 @@ impl VxlArena {
         debug_assert_eq!(span_len, range.len());
 
         self.used[range.clone()].fill(true);
-        self.data[range.clone()].copy_from_slice(span_data);
+        self.get_mut(range.clone()).copy_from_slice(span_data);
 
         range
     }
@@ -179,7 +209,7 @@ impl VxlArena {
     pub fn realloc(
         &mut self,
         span_range: VxlArenaSpanRange,
-        new_span_data: &VxlDataSlice,
+        new_span_data: &[VxlData],
     ) -> VxlArenaSpanRange {
         self.dealloc(span_range);
         self.alloc(new_span_data)
@@ -189,14 +219,14 @@ impl VxlArena {
         assert!(
             raw_data
                 .len()
-                .is_multiple_of(std::mem::size_of::<VxlWord>()),
+                .is_multiple_of(std::mem::size_of::<VxlData>()),
             "tried to populate vxl arena with partial word data"
         );
 
-        let src_data = bytemuck::cast_slice(raw_data);
-
+        let src_data: &[VxlData] = bytemuck::cast_slice(raw_data);
         self.used[..src_data.len()].fill(true);
-        self.data[..src_data.len()].copy_from_slice(src_data);
+
+        self.get_mut(0..src_data.len()).copy_from_slice(src_data);
 
         self.used[src_data.len()..].fill(false);
     }

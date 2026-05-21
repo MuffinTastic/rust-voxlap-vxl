@@ -1,11 +1,11 @@
-use std::ops::{Range, RangeInclusive};
+use std::ops::RangeInclusive;
 
 use smallvec::SmallVec;
 
 use crate::{
-    MAX_VERTICAL_STACK, MAXZDIM, VSID, VxlColor, VxlDirection, VxlState,
-    arena::{VxlArena, VxlArenaSpanRangePacked, VxlDataSlice, VxlWord},
-    slab::{self, VxlSlab, VxlSlabColumn, VxlSlabScanner},
+    MAX_VERTICAL_STACK, MAXZDIM, VSID, VxlColor, VxlState,
+    arena::{VxlArena, VxlArenaSpanRangePacked, VxlData},
+    slab::{VxlSlab, VxlSlabColumn, VxlSlabScanner},
 };
 
 type VxlCompiledColumns = [VxlArenaSpanRangePacked; VSID * VSID];
@@ -27,9 +27,9 @@ impl VxlCompiledRLE {
         y as usize * VSID + x as usize
     }
 
-    fn column_data(&self, x: i32, y: i32) -> &VxlDataSlice {
+    fn column_data(&self, x: i32, y: i32) -> &[VxlData] {
         let column_range = self.columns[Self::get_index(x, y)];
-        &self.arena.data()[column_range.unpack()]
+        self.arena.get(column_range.unpack())
     }
 
     pub fn is_voxel_solid(&self, x: i32, y: i32, z: i32) -> bool {
@@ -41,7 +41,7 @@ impl VxlCompiledRLE {
         Self::is_voxel_solid_inner(column, z)
     }
 
-    fn is_voxel_solid_inner(column: &[VxlWord], z: i32) -> bool {
+    fn is_voxel_solid_inner(column: &[VxlData], z: i32) -> bool {
         let mut cursor = 0;
 
         loop {
@@ -64,22 +64,22 @@ impl VxlCompiledRLE {
         }
     }
 
-    /// z_range is [z0, z1] - inclusive
-    pub fn any_voxel_solid(&self, x: i32, y: i32, z_range: RangeInclusive<i32>) -> bool {
+    /// range is [z_start, z_end] - inclusive
+    pub fn any_voxel_solid(&self, x: i32, y: i32, z_start: i32, z_end: i32) -> bool {
         if !(0..VSID as i32).contains(&x) || !(0..VSID as i32).contains(&y) {
             return false;
         }
 
         let column = self.column_data(x, y);
-        Self::any_voxel_solid_inner(column, z_range)
+        Self::any_voxel_solid_inner(column, z_start, z_end)
     }
 
-    fn any_voxel_solid_inner(column: &[VxlWord], z_range: RangeInclusive<i32>) -> bool {
-        if *z_range.end() < 0 {
+    fn any_voxel_solid_inner(column: &[VxlData], z_start: i32, z_end: i32) -> bool {
+        if z_end < 0 {
             return false;
         }
 
-        if *z_range.start() >= MAXZDIM as i32 {
+        if z_start >= MAXZDIM as i32 {
             return true;
         }
 
@@ -88,7 +88,7 @@ impl VxlCompiledRLE {
         loop {
             let span = VxlCompiledSpan::new(&column[cursor..]);
 
-            if *z_range.end() < span.solid_start() as i32 {
+            if z_end < span.solid_start() as i32 {
                 return false;
             }
 
@@ -96,7 +96,7 @@ impl VxlCompiledRLE {
                 return true;
             }
 
-            if *z_range.start() <= span.solid_end() as i32 {
+            if z_start <= span.solid_end() as i32 {
                 return true;
             }
 
@@ -104,22 +104,22 @@ impl VxlCompiledRLE {
         }
     }
 
-    /// z_range is [z0, z1] - inclusive
-    pub fn any_voxel_empty(&self, x: i32, y: i32, z_range: RangeInclusive<i32>) -> bool {
+    /// range is [z_start, z_end] - inclusive
+    pub fn any_voxel_empty(&self, x: i32, y: i32, z_start: i32, z_end: i32) -> bool {
         if !(0..VSID as i32).contains(&x) || !(0..VSID as i32).contains(&y) {
             return true;
         }
 
         let column = self.column_data(x, y);
-        Self::any_voxel_empty_inner(column, z_range)
+        Self::any_voxel_empty_inner(column, z_start, z_end)
     }
 
-    fn any_voxel_empty_inner(column: &[VxlWord], z_range: RangeInclusive<i32>) -> bool {
-        if *z_range.end() >= MAXZDIM as i32 {
+    fn any_voxel_empty_inner(column: &[VxlData], z_start: i32, z_end: i32) -> bool {
+        if z_end >= MAXZDIM as i32 {
             return true;
         }
 
-        if *z_range.start() >= MAXZDIM as i32 {
+        if z_start >= MAXZDIM as i32 {
             return false;
         }
 
@@ -128,7 +128,7 @@ impl VxlCompiledRLE {
         loop {
             let span = VxlCompiledSpan::new(&column[cursor..]);
 
-            if *z_range.start() < span.solid_start() as i32 {
+            if z_start < span.solid_start() as i32 {
                 return true;
             }
 
@@ -137,7 +137,7 @@ impl VxlCompiledRLE {
                 return false;
             }
 
-            if *z_range.end() <= span.solid_end() as i32 {
+            if z_end <= span.solid_end() as i32 {
                 return false;
             }
 
@@ -154,7 +154,7 @@ impl VxlCompiledRLE {
         Self::get_floor_z_inner(column, z)
     }
 
-    fn get_floor_z_inner(column: &[VxlWord], z: i32) -> i32 {
+    fn get_floor_z_inner(column: &[VxlData], z: i32) -> i32 {
         if z >= MAXZDIM as i32 {
             return z;
         }
@@ -191,7 +191,7 @@ impl VxlCompiledRLE {
         Self::get_voxel_inner(column, z)
     }
 
-    fn get_voxel_inner(column: &[VxlWord], z: i32) -> VxlState {
+    fn get_voxel_inner(column: &[VxlData], z: i32) -> VxlState {
         if z >= MAXZDIM as i32 {
             return VxlState::Unexposed;
         }
@@ -238,7 +238,7 @@ impl VxlCompiledRLE {
         Self::populate_slabs_inner(compiled_column, slab_column);
     }
 
-    fn populate_slabs_inner(compiled_column: &[VxlWord], slab_column: &mut VxlSlabColumn) {
+    fn populate_slabs_inner(compiled_column: &[VxlData], slab_column: &mut VxlSlabColumn) {
         let mut cursor = 0;
 
         loop {
@@ -273,12 +273,12 @@ impl VxlCompiledRLE {
         let old_column_range = self.columns[column_index];
 
         // Allocate enough space on the stack for the worst case scenario for the RLE
-        let mut new_column: [VxlWord; MAX_VERTICAL_STACK * VxlCompiledSpan::MIN_WORDS + 1] =
+        let mut new_column: [VxlData; MAX_VERTICAL_STACK * VxlCompiledSpan::MIN_WORDS + 1] =
             [Default::default(); _];
 
         let new_column_len = {
             // We'll need the range later for realloc so this access is split
-            let old_column = &self.arena.data()[old_column_range.unpack()];
+            let old_column = self.arena.get(old_column_range.unpack());
 
             Self::compile_column_inner(slab_column, slab_neighbors, &mut new_column, old_column)
         };
@@ -293,8 +293,8 @@ impl VxlCompiledRLE {
     fn compile_column_inner(
         slab_column: &VxlSlabColumn,
         slab_neighbors: [Option<&VxlSlabColumn>; 4],
-        new_column: &mut [VxlWord],
-        old_column: &[VxlWord],
+        new_column: &mut [VxlData],
+        old_column: &[VxlData],
     ) -> usize {
         // Grab existing color data
         let mut old_color_runs: ColorRunVec<'_> = SmallVec::new();
@@ -494,7 +494,7 @@ impl VxlCompiledRLE {
     }
 
     fn compile_write_header(
-        new_column: &mut [VxlWord],
+        new_column: &mut [VxlData],
         header_cursor: &mut usize,
         cursor: &mut usize,
         mut header: VxlCompiledSpanHeader,
@@ -519,7 +519,7 @@ impl VxlCompiledRLE {
     }
 
     fn compile_write_color(
-        new_column: &mut [VxlWord],
+        new_column: &mut [VxlData],
         cursor: &mut usize,
         color_run_cursor: &mut usize,
         color_runs: &ColorRunVec,
@@ -603,7 +603,7 @@ impl VxlCompiledRLE {
     }
 
     fn compile_get_column_color_runs<'d>(
-        column: &'d VxlDataSlice,
+        column: &'d [VxlData],
         color_runs: &mut ColorRunVec<'d>,
     ) {
         let mut cursor = 0;
@@ -637,7 +637,7 @@ impl<'d> VxlCompiledSpan<'d> {
     const MIN_WORDS: usize = 2; // header + 1 color
 
     /// Assumes the header is at [0]. Use slices!
-    fn new(data: &'d [VxlWord]) -> Self {
+    fn new(data: &'d [VxlData]) -> Self {
         let header: &VxlCompiledSpanHeader = bytemuck::cast_ref(&data[0]);
         const COLOR_DATA_START: usize = 1;
 
@@ -732,8 +732,8 @@ struct VxlCompiledSpanHeader {
 
 impl VxlCompiledSpanHeader {
     const __: () = {
-        assert!(std::mem::size_of::<Self>() == std::mem::size_of::<VxlWord>());
-        assert!(std::mem::align_of::<Self>() <= std::mem::align_of::<VxlWord>());
+        assert!(std::mem::size_of::<Self>() == std::mem::size_of::<VxlData>());
+        assert!(std::mem::align_of::<Self>() <= std::mem::align_of::<VxlData>());
     };
 
     fn is_last_span(&self) -> bool {

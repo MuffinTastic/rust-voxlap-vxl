@@ -4,7 +4,7 @@ mod slab;
 
 use std::ops::{Range, RangeInclusive};
 
-use crate::{arena::VxlWord, compiled::VxlCompiledRLE, slab::{VxlSlab, VxlSlabCache}};
+use crate::{arena::VxlData, compiled::VxlCompiledRLE, slab::{VxlSlab, VxlSlabCache}};
 
 // ----- //
 
@@ -43,14 +43,14 @@ impl VxlMap {
         self.compiled.is_voxel_solid(x, y, z)
     }
 
-    /// Checks if any voxels are solid within the inclusive range [z0, z1]
-    fn any_voxel_solid(&self, x: i32, y: i32, z_range: RangeInclusive<i32>) -> bool {
-        self.compiled.any_voxel_solid(x, y, z_range)
+    /// Checks if any voxels are solid within the inclusive range [z_start, z_end]
+    fn any_voxel_solid(&self, x: i32, y: i32, z_start: i32, z_end: i32) -> bool {
+        self.compiled.any_voxel_solid(x, y, z_start, z_end)
     }
 
-    /// Checks if any voxels are empty within the inclusive z range [z0, z1]
-    fn any_voxel_empty(&self, x: i32, y: i32, z_range: RangeInclusive<i32>) -> bool {
-        self.compiled.any_voxel_empty(x, y, z_range)
+    /// Checks if any voxels are empty within the inclusive z range [z_start, z_end]
+    fn any_voxel_empty(&self, x: i32, y: i32, z_start: i32, z_end: i32) -> bool {
+        self.compiled.any_voxel_empty(x, y, z_start, z_end)
     }
 
     // Gets the solid surface z position directly below x, y, z.
@@ -65,13 +65,15 @@ impl VxlMap {
 
     fn test(&mut self) {
 
-        let edit_x_range = 0..32;
-        let edit_y_range = 0..32;
+        let x_start = 0;
+        let x_end = 32;
+        let y_start = 0;
+        let y_end = 32;
 
-        let mut ctx = self.slab_cache.start_edits(&mut self.compiled, edit_x_range.clone(), edit_y_range.clone());
+        let mut ctx = self.slab_cache.start_edits(&mut self.compiled, x_start, x_end, y_start, y_end);
 
-        for y in edit_y_range {
-            for x in edit_x_range.clone() {
+        for y in y_start..=y_end {
+            for x in x_start..=y_end {
                 if let Some(column) = ctx.edit_column(x) {
                     column.insert(VxlSlab {
                         start: 0,
@@ -85,106 +87,6 @@ impl VxlMap {
 
         ctx.finish();
     }
-
-
-    /* fn get_column_slabs<'d>(
-        data: &'d VxlArenaData,
-        column_pos: VxlArenaSpanRangePacked,
-    ) -> (
-        SmallVec<[VxlCompiledSpan<'d>; VXL_MAX_VERTICAL]>,
-        VxlArenaSpanRange,
-    ) {
-        let mut spans = SmallVec::new();
-        let mut cursor = column_pos.0 as usize;
-        let cursor_start = cursor;
-
-        loop {
-            let header: &VxlCompiledSpanHeader = bytemuck::cast_ref(&data[cursor]);
-
-            let top_color_length = header.top_color_end - header.top_color_start + 1;
-            let cursor_top_color_start = cursor + 1;
-            let cursor_top_color_end = cursor_top_color_start + top_color_length as usize;
-
-            let top_color_heights = header.top_color_start..header.top_color_end + 1;
-            let top_colors: &[VxlColor] =
-                bytemuck::cast_slice(&data[cursor_top_color_start..cursor_top_color_end]);
-
-            if header.len == 0 {
-                spans.push(VxlCompiledSpan {
-                    header,
-                    top_colors: VxlCompiledColorRun {
-                        heights: top_color_heights,
-                        colors: top_colors,
-                    },
-                    bottom_colors: None,
-                });
-
-                break;
-            }
-
-            let bottom_color_length = (header.len - 1) - top_color_length;
-
-            let next_header: &VxlCompiledSpanHeader =
-                bytemuck::cast_ref(&data[cursor + header.len as usize]);
-
-            let z_bottom_color_end = next_header.air_start;
-            let z_bottom_color_start = z_bottom_color_end - bottom_color_length;
-
-            let bottom_color_z = z_bottom_color_start..z_bottom_color_end;
-
-            let cursor_bottom_color_start = cursor_top_color_end + 1;
-            let cursor_bottom_color_end = cursor_bottom_color_start + bottom_color_length as usize;
-
-            let bottom_colors: &[VxlColor] =
-                bytemuck::cast_slice(&data[cursor_bottom_color_start..cursor_bottom_color_end]);
-
-            spans.push(VxlCompiledSpan {
-                header,
-                top_colors: VxlCompiledColorRun {
-                    heights: top_color_heights,
-                    colors: top_colors,
-                },
-                bottom_colors: Some(VxlCompiledColorRun {
-                    heights: bottom_color_z,
-                    colors: bottom_colors,
-                }),
-            });
-
-            cursor += header.len as usize;
-        }
-
-        let cursor_end = cursor - 1;
-
-        (spans, cursor_start..cursor_end)
-    }
-
-    */
-
-    /*
-    fn get_column_range(
-        data: &VxlArenaData,
-        column_start: VxlArenaSpanRangePacked,
-    ) -> Range<usize> {
-        let mut cursor = column_start.0 as usize;
-        let cursor_start = cursor;
-
-        loop {
-            let header: &VxlCompiledSpanHeader = bytemuck::cast_ref(&data[cursor]);
-
-            let color_length_top = header.top_color_end - header.top_color_start + 1;
-            let color_length_bottom = (header.len - 1) - color_length_top;
-            cursor += (color_length_top + color_length_bottom) as usize;
-
-            if header.len == 0 {
-                break;
-            }
-        }
-
-        let cursor_end = cursor;
-
-        cursor_start..cursor_end
-    }
-     */
 
     fn color_func(x: i32, y: i32, z: i32) -> VxlColor {
         VxlColor {
@@ -220,8 +122,8 @@ struct VxlColor {
 
 impl VxlColor {
     const __: () = {
-        assert!(std::mem::size_of::<Self>() == std::mem::size_of::<VxlWord>());
-        assert!(std::mem::align_of::<Self>() <= std::mem::align_of::<VxlWord>());
+        assert!(std::mem::size_of::<Self>() == std::mem::size_of::<VxlData>());
+        assert!(std::mem::align_of::<Self>() <= std::mem::align_of::<VxlData>());
     };
 }
 

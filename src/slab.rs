@@ -25,27 +25,34 @@ impl VxlSlabCache {
     pub fn start_edits<'c>(
         &'c mut self,
         compiled: &'c mut VxlCompiledRLE,
-        mut x_range: Range<i32>,
-        mut y_range: Range<i32>,
+        mut x_start: i32,
+        mut x_end: i32,
+        mut y_start: i32,
+        mut y_end: i32,
     ) -> VxlSlabCacheCtx<'c> {
-        x_range.start = x_range.start.max(0);
-        x_range.end = x_range.end.min(VSID as i32);
-        y_range.start = y_range.start.max(0);
-        y_range.end = y_range.end.min(VSID as i32);
+        x_start = x_start.max(0);
+        x_end = x_end.min(VSID as i32);
+        y_start = y_start.max(0);
+        y_end = y_end.min(VSID as i32);
 
-        let flush_x_range = i32::max(0, x_range.start - 1)..i32::min(VSID as i32, x_range.end + 1);
-        let support_x_range =
-            i32::max(0, flush_x_range.start - 1)..i32::min(VSID as i32, flush_x_range.end + 1);
+        let flush_x_start = i32::max(0, x_start - 1);
+        let flush_x_end = i32::min(VSID as i32, x_end + 1);
+
+        let support_x_start = i32::max(0, flush_x_start - 1);
+        let support_x_end = i32::min(VSID as i32, flush_x_end + 1);
 
         let mut ctx = VxlSlabCacheCtx {
             columns: self.columns.as_mut_slice(),
             compiled,
             base_slot: 0,
-            edit_x_range: x_range,
-            flush_x_range,
-            support_x_range,
-            current_y: y_range.start,
-            y_range_end: y_range.end,
+            edit_x_start: x_start,
+            edit_x_end: x_end,
+            flush_x_start,
+            flush_x_end,
+            support_x_start,
+            support_x_end,
+            y_end,
+            current_y: y_start,
         };
 
         ctx.init();
@@ -57,13 +64,15 @@ impl VxlSlabCache {
 /// Example usage:
 ///
 /// ```rust,ignore
-/// let edit_x_range = 0..32;
-/// let edit_y_range = 0..32;
+/// let x_start = 0;
+/// let x_end = 32;
+/// let y_start = 0;
+/// let y_end = 32;
 ///
-/// let mut ctx = self.slab_cache.start_edits(&mut self.compiled, edit_x_range.clone(), edit_y_range.clone());
+/// let mut ctx = self.slab_cache.start_edits(&mut self.compiled, x_start, x_end, y_start, y_end);
 ///
-/// for y in edit_y_range {
-///     for x in edit_x_range.clone() {
+/// for y in y_start..=y_end {
+///     for x in x_start..=y_end {
 ///         if let Some(column) = ctx.edit_column(x) {
 ///             column.insert(VxlSlab {
 ///                 start: 0,
@@ -71,10 +80,10 @@ impl VxlSlabCache {
 ///             });
 ///         }
 ///     }
-///        
+///
 ///     ctx.advance_and_flush();
 /// }
-///    
+///
 /// ctx.finish();
 /// ```
 pub(crate) struct VxlSlabCacheCtx<'c> {
@@ -83,12 +92,15 @@ pub(crate) struct VxlSlabCacheCtx<'c> {
 
     base_slot: usize,
 
-    edit_x_range: Range<i32>,
-    flush_x_range: Range<i32>,
-    support_x_range: Range<i32>,
+    edit_x_start: i32,
+    edit_x_end: i32,
+    flush_x_start: i32,
+    flush_x_end: i32,
+    support_x_start: i32,
+    support_x_end: i32,
+    y_end: i32,
 
     current_y: i32,
-    y_range_end: i32,
 }
 
 impl<'c> VxlSlabCacheCtx<'c> {
@@ -139,15 +151,15 @@ impl<'c> VxlSlabCacheCtx<'c> {
     }
 
     fn init(&mut self) {
-        for i in (self.support_x_range.start as usize * VxlSlabCache::WIDTH)
-            ..(self.support_x_range.end as usize * VxlSlabCache::WIDTH)
+        for i in (self.support_x_start as usize * VxlSlabCache::WIDTH)
+            ..=(self.support_x_end as usize * VxlSlabCache::WIDTH)
         {
             self.columns[i] = None;
         }
     }
 
     fn reset_stale_row(&mut self) {
-        for x in self.support_x_range.clone() {
+        for x in self.support_x_start..=self.support_x_end {
             if let Some(i) = Self::get_index_slot(self.base_slot, x, Self::STALE_ROW) {
                 self.columns[i] = None;
             }
@@ -202,7 +214,7 @@ impl<'c> VxlSlabCacheCtx<'c> {
             return;
         }
 
-        for flush_x in self.flush_x_range.clone() {
+        for flush_x in self.flush_x_start..=self.flush_x_end {
             let i = Self::get_index_y(self.base_slot, self.current_y, flush_x, flush_y)
                 .expect("VxlSlabCacheCtx current row flush OOB");
 
@@ -254,7 +266,7 @@ impl<'c> VxlSlabCacheCtx<'c> {
     }
 
     pub fn edit_column(&mut self, x: i32) -> Option<&mut VxlSlabColumn> {
-        if !self.edit_x_range.contains(&x) {
+        if !(self.edit_x_start..=self.edit_x_end).contains(&x) {
             return None;
         }
 
