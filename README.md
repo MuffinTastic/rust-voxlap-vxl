@@ -4,7 +4,11 @@ Reimplementation of VOXLAP's voxel storage in hopefully-idiomatic Rust:
 
 - Compressed in-memory using the same RLE format as .vxl map files
 - Batched edits
+
+Todo:
+
 - Floating block detection
+- Make errors less catastrophic?
 
 VOXLAP engine by Ken Silverman (http://advsys.net/ken)
 
