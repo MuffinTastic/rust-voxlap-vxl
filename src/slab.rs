@@ -22,14 +22,14 @@ impl VxlSlabCache {
         Self { columns }
     }
 
-    pub fn start_edits<'c>(
+    pub fn start_edits<'c, T: VxlRLETarget>(
         &'c mut self,
-        compiled: &'c mut VxlCompiledRLE,
+        compiled: &'c mut T,
         mut x_start: i32,
         mut x_end: i32,
         mut y_start: i32,
         mut y_end: i32,
-    ) -> VxlSlabCacheCtx<'c> {
+    ) -> VxlSlabCacheCtx<'c, T> {
         x_start = x_start.max(0);
         x_end = x_end.min(VSID as i32);
         y_start = y_start.max(0);
@@ -61,6 +61,33 @@ impl VxlSlabCache {
     }
 }
 
+pub(crate) trait VxlRLETarget {
+    fn populate_slabs(&self, x: i32, y: i32, slab_column: &mut VxlSlabColumn);
+    fn recompile_column(
+        &mut self,
+        x: i32,
+        y: i32,
+        slab_column: &VxlSlabColumn,
+        slab_neighbors: [Option<&VxlSlabColumn>; 4]
+    );
+}
+
+impl VxlRLETarget for VxlCompiledRLE {
+    fn populate_slabs(&self, x: i32, y: i32, slab_column: &mut VxlSlabColumn) {
+        self.populate_slabs(x, y, slab_column);
+    }
+
+    fn recompile_column(
+        &mut self,
+        x: i32,
+        y: i32,
+        slab_column: &VxlSlabColumn,
+        slab_neighbors: [Option<&VxlSlabColumn>; 4]
+    ) {
+        self.recompile_column(x, y, slab_column, slab_neighbors);
+    }
+}
+
 /// Example usage:
 ///
 /// ```rust,ignore
@@ -86,9 +113,9 @@ impl VxlSlabCache {
 ///
 /// ctx.finish();
 /// ```
-pub(crate) struct VxlSlabCacheCtx<'c> {
+pub(crate) struct VxlSlabCacheCtx<'c, T: VxlRLETarget> {
     columns: &'c mut [Option<VxlSlabColumn>],
-    compiled: &'c mut VxlCompiledRLE,
+    compiled: &'c mut T,
 
     base_slot: usize,
 
@@ -103,7 +130,7 @@ pub(crate) struct VxlSlabCacheCtx<'c> {
     current_y: i32,
 }
 
-impl<'c> VxlSlabCacheCtx<'c> {
+impl<'c, T: VxlRLETarget> VxlSlabCacheCtx<'c, T> {
     const STALE_ROW: usize = 0;
     const FLUSH_ROW: usize = 1;
     const EDIT_ROW: usize = 2;
@@ -592,5 +619,128 @@ impl<'c> VxlSlabScanner<'c> {
 mod tests {
     use super::*;
 
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct RecompileCall {
+        x: i32,
+        y: i32,
+        column: Vec<(u8, u8)>,
+        neighbors: [Option<Vec<(u8, u8)>>; 4],
+    }
+
+    #[derive(Default)]
+    struct MockRleTarget {
+        source_columns: Vec<((i32, i32), Vec<(u8, u8)>)>,
+        recompile_calls: Vec<RecompileCall>,
+    }
+
+    impl MockRleTarget {
+        fn with_source(mut self, x: i32, y: i32, slabs: &[(u8, u8)]) -> Self {
+            self.source_columns.push(((x, y), slabs.to_vec()));
+            self
+        }
+
+        fn source_slabs(&self, x: i32, y: i32) -> &[(u8, u8)] {
+            self.source_columns
+                .iter()
+                .find(|((sx, sy), _)| *sx == x && *sy == y)
+                .map(|(_, slabs)| slabs.as_slice())
+                .unwrap_or(&[])
+        }
+    }
+
+    impl VxlRLETarget for MockRleTarget {
+        fn populate_slabs(&self, x: i32, y: i32, slab_column: &mut VxlSlabColumn) {
+            for &(start, end) in self.source_slabs(x, y) {
+                slab_column.insert(VxlSlab { start, end });
+            }
+        }
+
+        fn recompile_column(
+            &mut self,
+            x: i32,
+            y: i32,
+            slab_column: &VxlSlabColumn,
+            slab_neighbors: [Option<&VxlSlabColumn>; 4],
+        ) {
+            self.recompile_calls.push(RecompileCall {
+                x,
+                y,
+                column: slab_snapshot(slab_column),
+                neighbors: slab_neighbors.map(|neighbor| neighbor.map(slab_snapshot)),
+            });
+        }
+    }
+
+    fn slab_snapshot(column: &VxlSlabColumn) -> Vec<(u8, u8)> {
+        column.slabs().iter().map(|s| (s.start, s.end)).collect()
+    }
+
+    fn call_for(target: &MockRleTarget, x: i32, y: i32) -> &RecompileCall {
+        target
+            .recompile_calls
+            .iter()
+            .find(|call| call.x == x && call.y == y)
+            .expect("missing recompile call")
+    }
+
+    #[test]
+    fn slab_cache_flushes_edit_and_dirty_neighbors_through_target() {
+        let mut cache = VxlSlabCache::new();
+        let mut target = MockRleTarget::default()
+            .with_source(10, 10, &[(20, 30)])
+            .with_source(10, 9, &[(4, 8)])
+            .with_source(10, 11, &[(40, 44)])
+            .with_source(9, 10, &[(12, 14)])
+            .with_source(11, 10, &[(50, 54)]);
+
+        {
+            let mut ctx = cache.start_edits(&mut target, 10, 10, 10, 10);
+            let column = ctx.edit_column(10).expect("edit column should load");
+            column.insert(VxlSlab { start: 24, end: 36 });
+
+            ctx.advance_and_flush();
+            ctx.finish();
+        }
+
+        let mut recompiled: Vec<_> = target
+            .recompile_calls
+            .iter()
+            .map(|call| (call.x, call.y))
+            .collect();
+        recompiled.sort();
+
+        assert_eq!(
+            recompiled,
+            vec![(9, 10), (10, 9), (10, 10), (10, 11), (11, 10)]
+        );
+
+        let center = call_for(&target, 10, 10);
+        assert_eq!(center.column, vec![(20, 36)]);
+        assert_eq!(
+            center.neighbors,
+            [
+                Some(vec![(4, 8)]),
+                Some(vec![(40, 44)]),
+                Some(vec![(12, 14)]),
+                Some(vec![(50, 54)]),
+            ]
+        );
+    }
+
+    #[test]
+    fn slab_cache_only_allows_edit_columns_inside_requested_x_range() {
+        let mut cache = VxlSlabCache::new();
+        let mut target = MockRleTarget::default().with_source(5, 7, &[(10, 12)]);
+
+        {
+            let mut ctx = cache.start_edits(&mut target, 5, 6, 7, 7);
+
+            assert!(ctx.edit_column(4).is_none());
+            assert!(ctx.edit_column(7).is_none());
+
+            let column = ctx.edit_column(5).expect("x=5 should be editable");
+            assert_eq!(slab_snapshot(column), vec![(10, 12)]);
+        }
+    }
 
 }
