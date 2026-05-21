@@ -34,7 +34,8 @@ impl VxlSlabCache {
         y_range.end = y_range.end.min(VSID as i32);
 
         let flush_x_range = i32::max(0, x_range.start - 1)..i32::min(VSID as i32, x_range.end + 1);
-        let support_x_range = i32::max(0, flush_x_range.start - 1)..i32::min(VSID as i32, flush_x_range.end + 1);
+        let support_x_range =
+            i32::max(0, flush_x_range.start - 1)..i32::min(VSID as i32, flush_x_range.end + 1);
 
         let mut ctx = VxlSlabCacheCtx {
             columns: self.columns.as_mut_slice(),
@@ -54,11 +55,11 @@ impl VxlSlabCache {
 }
 
 /// Example usage:
-/// 
+///
 /// ```rust,ignore
 /// let edit_x_range = 0..32;
 /// let edit_y_range = 0..32;
-/// 
+///
 /// let mut ctx = self.slab_cache.start_edits(&mut self.compiled, edit_x_range.clone(), edit_y_range.clone());
 ///
 /// for y in edit_y_range {
@@ -127,7 +128,7 @@ impl<'c> VxlSlabCacheCtx<'c> {
         }
 
         let y_offset = y - base_y;
-        
+
         if !(-2..=0).contains(&y_offset) {
             return None;
         }
@@ -229,11 +230,13 @@ impl<'c> VxlSlabCacheCtx<'c> {
                 let neighbor_x = flush_x + x_offset;
                 let neighbor_y = flush_y + y_offset;
 
-                Self::get_index_y(self.base_slot, self.current_y, neighbor_x, neighbor_y).map(|ni| {
-                    self.columns[ni]
-                        .as_ref()
-                        .expect("VxlSlabCacheCtx flush in-bounds neighbor unloaded")
-                })
+                Self::get_index_y(self.base_slot, self.current_y, neighbor_x, neighbor_y).map(
+                    |ni| {
+                        self.columns[ni]
+                            .as_ref()
+                            .expect("VxlSlabCacheCtx flush in-bounds neighbor unloaded")
+                    },
+                )
             });
 
             // Do it
@@ -243,7 +246,9 @@ impl<'c> VxlSlabCacheCtx<'c> {
 
             // I don't think this is even necessary, rows only get flushed once and then the cache advances
             // But just to be sure...
-            let column = self.columns[i].as_mut().expect("VxlSlabCacheCtx flush compiled column disappeared");
+            let column = self.columns[i]
+                .as_mut()
+                .expect("VxlSlabCacheCtx flush compiled column disappeared");
             column.set_priority(VxlSlabColumnPriority::Support);
         }
     }
@@ -257,7 +262,7 @@ impl<'c> VxlSlabCacheCtx<'c> {
         let i = Self::get_index_y(self.base_slot, self.current_y, x, self.current_y)?;
 
         self.cache_column(x, self.current_y, VxlSlabColumnPriority::Edit);
-        
+
         // Since the edit row is at the edge of the cache, one of the 4 neighbors won't be immediately loaded
         // But this is okay, it'll get loaded as a neighbor as part of the flush
         self.cache_neighbors(x, self.current_y);
@@ -266,7 +271,7 @@ impl<'c> VxlSlabCacheCtx<'c> {
     }
 
     /// *Always* call this after a row has been edited
-    /// 
+    ///
     /// See example code in VxlSlabCacheCtx doc.
     pub fn advance_and_flush(&mut self) {
         // Compile
@@ -280,9 +285,8 @@ impl<'c> VxlSlabCacheCtx<'c> {
         self.base_slot = (self.base_slot + 1) % 3;
     }
 
-
     /// *Always* call this after edits are done.
-    /// 
+    ///
     /// See example code in VxlSlabCacheCtx doc.
     pub fn finish(mut self) {
         // Clear cache by advancing twice
@@ -488,11 +492,7 @@ impl VxlSlabColumn {
         }
     }
 
-    pub fn is_z_solid_cursor(
-        &self,
-        cursor: &mut usize,
-        z: u8,
-    ) -> bool {
+    pub fn is_z_solid_cursor(&self, cursor: &mut usize, z: u8) -> bool {
         while *cursor < self.len && self.slabs[*cursor].end <= z {
             *cursor += 1;
         }
@@ -506,7 +506,9 @@ impl VxlSlabColumn {
     }
 
     pub fn is_z_solid(&self, z: i32) -> bool {
-        if !(0..MAXZDIM as i32).contains(&z) { return false;}
+        if !(0..MAXZDIM as i32).contains(&z) {
+            return false;
+        }
 
         let mut cursor = 0;
         self.is_z_solid_cursor(&mut cursor, z as u8)
@@ -537,4 +539,44 @@ impl VxlSlabColumnPriority {
 pub(crate) struct VxlSlab {
     pub start: u8,
     pub end: u8, // exclusive
+}
+
+pub(crate) struct VxlSlabScanner<'c> {
+    column: &'c VxlSlabColumn,
+    cursor: usize,
+}
+
+impl<'c> VxlSlabScanner<'c> {
+    pub fn new(column: &'c VxlSlabColumn) -> Self {
+        Self { column, cursor: 0 }
+    }
+
+    pub fn is_solid(&mut self, z: i32) -> bool {
+        self.advance_to(z);
+
+        self.column
+            .slabs()
+            .get(self.cursor)
+            .map(|s| (s.start as i32..s.end as i32).contains(&z))
+            .unwrap_or(false)
+    }
+
+    pub fn advance_to(&mut self, z: i32) {
+        while self.cursor < self.column.len() && self.column.slabs()[self.cursor].end as i32 <= z {
+            self.cursor += 1;
+        }
+    }
+
+    pub fn next_boundary_from(&self, z: i32) -> Option<i32> {
+        let slabs = self.column.slabs();
+        let slab = slabs.get(self.cursor)?;
+
+        if z < slab.start as i32 {
+            Some(slab.start as i32)
+        } else if z < slab.end as i32 {
+            Some(slab.end as i32)
+        } else {
+            slabs.get(self.cursor + 1).map(|s| s.start as i32)
+        }
+    }
 }
