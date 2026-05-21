@@ -42,7 +42,7 @@ impl VxlArenaSpanRangePacked {
 }
 
 pub type VxlData = u32;
-const VXL_WORD_SIZE: usize = std::mem::size_of::<VxlData>();
+pub const VXL_WORD_SIZE: usize = std::mem::size_of::<VxlData>();
 
 // A value of 16 here with a VSID of 512 comes out to 16mb
 // It's unlikely that the arena will get saturated through normal use
@@ -101,6 +101,19 @@ impl VxlArena {
         }
     }
 
+    pub fn get_bytes(&self, span_range: VxlArenaSpanRange) -> &[u8] {
+        assert!(span_range.start < VXL_ARENA_WORDS && span_range.end <= VXL_ARENA_WORDS);
+        assert!(self.used[span_range.clone()].all());
+
+        // All bits are valid, return a slice
+
+        unsafe {
+            let len = span_range.end - span_range.start;
+            let ptr = self.data.as_ptr().add(span_range.start).cast::<u8>();
+            slice::from_raw_parts(ptr, len * VXL_WORD_SIZE)
+        }
+    }
+
     pub fn get_mut(&mut self, span_range: VxlArenaSpanRange) -> &mut [VxlData] {
         assert!(span_range.start < VXL_ARENA_WORDS && span_range.end <= VXL_ARENA_WORDS);
         assert!(self.used[span_range.clone()].all());
@@ -116,6 +129,14 @@ impl VxlArena {
                 .cast::<VxlData>();
             slice::from_raw_parts_mut(ptr, len)
         }
+    }
+
+    pub fn used_bytes_count(&self) -> usize {
+        self.used.count_ones()* VXL_WORD_SIZE
+    }
+
+    pub fn free_bytes_count(&self) -> usize {
+        VXL_ARENA_WORDS * VXL_WORD_SIZE - self.used_bytes_count()
     }
 
     /// Finds an open spot in the arena, copies the span to that spot and returns where it lives
@@ -215,7 +236,7 @@ impl VxlArena {
         self.alloc(new_span_data)
     }
 
-    pub fn populate_raw(&mut self, raw_data: &[u8]) {
+    pub fn populate_raw(&mut self, raw_data: &[u8]) -> VxlArenaSpanRange {
         assert!(
             raw_data
                 .len()
@@ -229,6 +250,8 @@ impl VxlArena {
         self.get_mut(0..src_data.len()).copy_from_slice(src_data);
 
         self.used[src_data.len()..].fill(false);
+
+        0..src_data.len()
     }
 
     pub fn clear(&mut self) {
@@ -240,5 +263,106 @@ impl VxlArena {
 mod tests {
     use super::*;
 
-    
+    #[test]
+    fn span_range_pack_round_trips_start_and_len() {
+        let range = 1234..1299;
+
+        let packed = VxlArenaSpanRangePacked::from(range.clone());
+
+        assert_eq!(packed.unpack(), range);
+    }
+
+    #[test]
+    fn alloc_stores_words_and_advances_to_next_free_range() {
+        let mut arena = VxlArena::new();
+
+        let first = arena.alloc(&[1, 2, 3]);
+        let second = arena.alloc(&[4, 5]);
+
+        assert_eq!(first, 0..3);
+        assert_eq!(second, 3..5);
+        assert_eq!(arena.get(first), &[1, 2, 3]);
+        assert_eq!(arena.get(second), &[4, 5]);
+    }
+
+    #[test]
+    fn get_mut_allows_in_place_updates_for_allocated_range() {
+        let mut arena = VxlArena::new();
+        let range = arena.alloc(&[10, 20, 30]);
+
+        arena.get_mut(range.clone())[1] = 99;
+
+        assert_eq!(arena.get(range), &[10, 99, 30]);
+    }
+
+    #[test]
+    fn dealloc_makes_range_available_for_later_allocations() {
+        let mut arena = VxlArena::new();
+        let first = arena.alloc(&[1, 2, 3]);
+        let _second = arena.alloc(&[4, 5, 6]);
+
+        arena.dealloc(first.clone());
+        arena.next_alloc_start = 0;
+
+        let reused = arena.alloc(&[7, 8, 9]);
+
+        assert_eq!(reused, first);
+        assert_eq!(arena.get(reused), &[7, 8, 9]);
+    }
+
+    #[test]
+    fn realloc_replaces_data_and_invalidates_old_range() {
+        let mut arena = VxlArena::new();
+        let first = arena.alloc(&[1, 2, 3]);
+        let _block_reuse = arena.alloc(&[4, 5]);
+
+        let replacement = arena.realloc(first.clone(), &[9, 10, 11, 12]);
+
+        assert_ne!(replacement, first);
+        assert_eq!(arena.get(replacement), &[9, 10, 11, 12]);
+    }
+
+    #[test]
+    fn populate_raw_loads_words_and_clears_remaining_usage() {
+        let mut arena = VxlArena::new();
+        let old_range = arena.alloc(&[1, 2, 3, 4]);
+        assert_eq!(arena.get(old_range), &[1, 2, 3, 4]);
+
+        let raw_words = [10_u32, 20, 30];
+        let raw_bytes: &[u8] = bytemuck::cast_slice(&raw_words);
+
+        arena.populate_raw(raw_bytes);
+
+        assert_eq!(arena.get(0..3), &[10, 20, 30]);
+        assert!(!arena.used[3]);
+    }
+
+    #[test]
+    #[should_panic(expected = "tried to populate vxl arena with partial word data")]
+    fn populate_raw_rejects_partial_words() {
+        let mut arena = VxlArena::new();
+
+        arena.populate_raw(&[1, 2, 3]);
+    }
+
+    #[test]
+    #[should_panic]
+    fn get_rejects_deallocated_range() {
+        let mut arena = VxlArena::new();
+        let range = arena.alloc(&[1, 2, 3]);
+
+        arena.dealloc(range.clone());
+
+        let _ = arena.get(range);
+    }
+
+    #[test]
+    fn clear_marks_allocated_data_unused() {
+        let mut arena = VxlArena::new();
+        let range = arena.alloc(&[1, 2, 3]);
+
+        arena.clear();
+
+        assert!(!arena.used[range].any());
+    }
 }

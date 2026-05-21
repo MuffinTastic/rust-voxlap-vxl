@@ -21,7 +21,7 @@ const MAX_VERTICAL_STACK: usize = MAXZDIM / 2;
 /// Arena-backed voxel storage
 ///
 /// The map is stored as a 2D array
-struct VxlMap {
+pub struct VxlMap {
     compiled: VxlCompiledRLE,
 
     /// For caching solidity edits
@@ -29,7 +29,7 @@ struct VxlMap {
 }
 
 impl VxlMap {
-    fn build() -> VxlMapBuilder {
+    pub fn build() -> VxlMapBuilder {
         let compiled = VxlCompiledRLE::new();
         let slab_cache = VxlSlabCache::new();
 
@@ -39,27 +39,27 @@ impl VxlMap {
     }
 
     /// Checks if a given voxel is solid.
-    fn is_voxel_solid(&self, x: i32, y: i32, z: i32) -> bool {
+    pub fn is_voxel_solid(&self, x: i32, y: i32, z: i32) -> bool {
         self.compiled.is_voxel_solid(x, y, z)
     }
 
     /// Checks if any voxels are solid within the inclusive range [z_start, z_end]
-    fn any_voxel_solid(&self, x: i32, y: i32, z_start: i32, z_end: i32) -> bool {
+    pub fn any_voxel_solid(&self, x: i32, y: i32, z_start: i32, z_end: i32) -> bool {
         self.compiled.any_voxel_solid(x, y, z_start, z_end)
     }
 
     /// Checks if any voxels are empty within the inclusive z range [z_start, z_end]
-    fn any_voxel_empty(&self, x: i32, y: i32, z_start: i32, z_end: i32) -> bool {
+    pub fn any_voxel_empty(&self, x: i32, y: i32, z_start: i32, z_end: i32) -> bool {
         self.compiled.any_voxel_empty(x, y, z_start, z_end)
     }
 
     // Gets the solid surface z position directly below x, y, z.
-    fn get_floor_z(&self, x: i32, y: i32, z: i32) -> i32 {
+    pub fn get_floor_z(&self, x: i32, y: i32, z: i32) -> i32 {
         self.compiled.get_floor_z(x, y, z)
     }
 
     // Gets the state of a given voxel.
-    fn get_voxel(&self, x: i32, y: i32, z: i32) -> VxlState {
+    pub fn get_voxel(&self, x: i32, y: i32, z: i32) -> VxlState {
         self.compiled.get_voxel(x, y, z)
     }
 
@@ -98,12 +98,12 @@ impl VxlMap {
     }
 }
 
-struct VxlMapBuilder {
+pub struct VxlMapBuilder {
     map: VxlMap,
 }
 
 impl VxlMapBuilder {
-    fn finish(self) -> VxlMap {
+    pub fn finish(self) -> VxlMap {
         self.map
     }
 }
@@ -145,18 +145,27 @@ unsafe impl bytemuck::Zeroable for VxlColor {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VxlState {
     Air,
     Unexposed,
     Color(VxlColor),
 }
 
-#[derive(Debug, Clone, Copy)]
 pub enum VxlSet {
     Air,
-    ColorFunc,
+    ColorFunc(Box<dyn Fn(i32, i32, i32) -> VxlColor>),
     Color(VxlColor),
+}
+
+impl VxlSet {
+    pub fn color_func<F>(color_func: F)
+    -> Self
+    where F: Fn(i32, i32, i32) -> VxlColor + 'static
+    {
+        let boxed_func = Box::new(color_func);
+        Self::ColorFunc(boxed_func)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

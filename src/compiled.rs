@@ -1,11 +1,9 @@
-use std::ops::RangeInclusive;
+use std::{io, ops::RangeInclusive};
 
 use smallvec::SmallVec;
 
 use crate::{
-    MAX_VERTICAL_STACK, MAXZDIM, VSID, VxlColor, VxlState,
-    arena::{VxlArena, VxlArenaSpanRangePacked, VxlData},
-    slab::{VxlSlab, VxlSlabColumn, VxlSlabScanner},
+    MAX_VERTICAL_STACK, MAXZDIM, VSID, VxlColor, VxlSet, VxlState, arena::{VXL_WORD_SIZE, VxlArena, VxlArenaSpanRangePacked, VxlData}, slab::{VxlSlab, VxlSlabColumn, VxlSlabScanner}
 };
 
 type VxlCompiledColumns = [VxlArenaSpanRangePacked; VSID * VSID];
@@ -16,14 +14,98 @@ pub struct VxlCompiledRLE {
 }
 
 impl VxlCompiledRLE {
-    pub fn new() -> Self {
-        let arena = VxlArena::new();
-        let columns = unsafe { Box::<VxlCompiledColumns>::new_zeroed().assume_init() };
+    // Initialize 
+    pub fn new_flat_at_z(set: &VxlSet, z: i32) -> Self {
+        assert!((0..MAXZDIM as i32 - 1).contains(&z));
+        assert!(!matches!(set, VxlSet::Air), "VxlCompiledRLE can't create voxel volume with air");
+
+        let mut arena = VxlArena::new();
+        let mut columns = unsafe { Box::<VxlCompiledColumns>::new_zeroed().assume_init() };
+
+        for (i, column) in columns.iter_mut().enumerate() {
+            let x = (i % VSID) as i32;
+            let y = (i / VSID) as i32;
+
+            let color = match set {
+                VxlSet::ColorFunc(func) => func(x, y, z),
+                VxlSet::Color(vxl_color) => *vxl_color,
+                VxlSet::Air => unreachable!(),
+            }; 
+
+            let column_data: [VxlData; 2] = [
+                VxlCompiledSpanHeader {
+                    len: 0,
+                    top_color_start: (MAXZDIM as u8) - 1,
+                    top_color_end: (MAXZDIM as u8) - 1,
+                    air_start: 0,
+                }.into(),
+                color.into()
+            ];
+
+            *column = arena.alloc(&column_data).into();
+        }
 
         Self { arena, columns }
     }
 
+    pub fn new_from_data(data: &[u8]) -> Self {
+        assert!(data.len() > VXL_WORD_SIZE * VSID * VSID * 2, "not enough data for a valid map");
+
+        let mut arena = VxlArena::new();
+        let mut columns = unsafe { Box::<VxlCompiledColumns>::new_zeroed().assume_init() };
+
+        // Copy data into the arena
+        let range = arena.populate_raw(data);
+
+        // Now we populate the columns
+        // Get a reference to the column data
+        let data = arena.get(range);
+
+        let mut cursor = 0;
+
+        // Walk through every column...
+        for i in 0..VSID * VSID {
+            let len = Self::get_column_len(&data[cursor..]);
+            columns[i] = (cursor..cursor + len).into();
+            cursor += len;
+        }
+
+        Self { arena, columns }
+    }
+
+    pub fn arena(&self) -> &VxlArena {
+        &self.arena
+    }
+
+    pub fn write_columns<W: io::Write>(&self, writer: &mut W) -> Result<(), io::Error> {
+        for column in self.columns.iter() {
+            let data = self.arena.get_bytes(column.unpack());
+            writer.write(data)?;
+        }
+
+        Ok(())
+    }
+
+    pub fn write_column<W: io::Write>(&self, writer: &mut W, x: i32, y: i32) -> Result<(), io::Error> {
+        let column_range = self.columns[Self::get_index(x, y)];
+        let data = self.arena.get_bytes(column_range.unpack());
+        writer.write(data)?;
+
+        Ok(())
+    }
+
+    pub fn write_column_index<W: io::Write>(&self, writer: &mut W, i: usize) -> Result<(), io::Error> {
+        let column_range = self.columns[i];
+        let data = self.arena.get_bytes(column_range.unpack());
+        writer.write(data)?;
+
+        Ok(())
+    }
+
     fn get_index(x: i32, y: i32) -> usize {
+        assert!((0..VSID as i32).contains(&x));
+        assert!((0..VSID as i32).contains(&y));
+
         y as usize * VSID + x as usize
     }
 
@@ -618,10 +700,28 @@ impl VxlCompiledRLE {
                 break;
             }
 
-            color_runs.push(span.bottom_colors().unwrap());
+            if let Some(bottom_colors) = span.bottom_colors() {
+                color_runs.push(bottom_colors);
+            }
 
             cursor += span.header.len as usize;
         }
+    }
+
+    fn get_column_len(column: &[VxlData]) -> usize {
+        let mut cursor = 0;
+
+        loop {
+            let header = VxlCompiledSpanHeader::ref_from(&column[cursor]);
+
+            cursor += header.true_len();
+
+            if header.is_last_span() {
+                break;
+            }
+        }
+
+        cursor
     }
 }
 
@@ -637,7 +737,7 @@ impl<'d> VxlCompiledSpan<'d> {
 
     /// Assumes the header is at [0]. Use slices!
     fn new(data: &'d [VxlData]) -> Self {
-        let header: &VxlCompiledSpanHeader = bytemuck::cast_ref(&data[0]);
+        let header = VxlCompiledSpanHeader::ref_from(&data[0]);
 
         Self { data, header }
     }
@@ -664,7 +764,7 @@ impl<'d> VxlCompiledSpan<'d> {
 
         // To find the bottom color start and end z coords we need to read the next header
         let next_header: Option<&VxlCompiledSpanHeader> = (!self.header.is_last_span())
-            .then(|| bytemuck::cast_ref(&self.data[self.header.len as usize]));
+            .then(|| VxlCompiledSpanHeader::ref_from(&self.data[self.header.len as usize]));
 
         match has_bottom_colors {
             true => {
@@ -694,7 +794,7 @@ impl<'d> VxlCompiledSpan<'d> {
 
     fn solid_end(&self) -> u8 {
         let next_header: Option<&VxlCompiledSpanHeader> = (!self.header.is_last_span())
-            .then(|| bytemuck::cast_ref(&self.data[self.header.len as usize]));
+            .then(|| VxlCompiledSpanHeader::ref_from(&self.data[self.header.len as usize]));
 
         next_header
             .map(|header| header.air_start - 1)
@@ -742,6 +842,10 @@ impl VxlCompiledSpanHeader {
         assert!(std::mem::align_of::<Self>() <= std::mem::align_of::<VxlData>());
     };
 
+    fn ref_from(data: &VxlData) -> &Self {
+        bytemuck::cast_ref(data)
+    }
+
     fn is_last_span(&self) -> bool {
         self.len == 0
     }
@@ -760,6 +864,16 @@ impl VxlCompiledSpanHeader {
 
     fn bottom_color_len(&self) -> u8 {
         self.total_colors() - self.top_color_len()
+    }
+
+    fn true_len(&self) -> usize {
+        if self.is_last_span() {
+            let top_color_len = self.top_color_len();
+            assert_ne!(top_color_len, 0, "something went really bad");
+            (top_color_len + 1) as usize
+        } else {
+            self.len as usize
+        }
     }
 }
 
@@ -787,45 +901,51 @@ mod tests {
         bytemuck::cast(column[i])
     }
 
-    fn single_span_column() -> Vec<VxlData> {
+    fn test_column() -> Vec<VxlData> {
         vec![
-            // Air: 0..10, top colors: 10..=12, unexposed solid: 13..=63
+            // Air: 0..3, top colors: 3..=4, solid: 5..=7, bottom colors: 8..=10
             VxlCompiledSpanHeader {
-                len: 0,
-                top_color_start: 10,
-                top_color_end: 12,
+                len: 6,
+                top_color_start: 3,
+                top_color_end: 4,
                 air_start: 0,
             }
             .into(),
-            VxlColor::new(10, 0, 0, 0x80).into(),
-            VxlColor::new(11, 0, 0, 0x80).into(),
-            VxlColor::new(12, 0, 0, 0x80).into(),
-        ]
-    }
-
-    fn two_span_column() -> Vec<VxlData> {
-        vec![
-            // Air: 0..5, top colors: 5..=6, solid: 7..=17, bottom colors: 18..=19
+            VxlColor::new(3, 30, 0, 0x80).into(),
+            VxlColor::new(4, 40, 0, 0x80).into(),
+            VxlColor::new(8, 80, 0, 0x80).into(),
+            VxlColor::new(9, 90, 0, 0x80).into(),
+            VxlColor::new(10, 100, 0, 0x80).into(),
+            // Air: 11..15, top color: 16, solid: 17..=18, no bottom colors
             VxlCompiledSpanHeader {
-                len: 5,
-                top_color_start: 5,
-                top_color_end: 6,
-                air_start: 0,
+                len: 2,
+                top_color_start: 16,
+                top_color_end: 16,
+                air_start: 11,
             }
             .into(),
-            VxlColor::new(5, 0, 0, 0x80).into(),
-            VxlColor::new(6, 0, 0, 0x80).into(),
-            VxlColor::new(18, 0, 0, 0x80).into(),
-            VxlColor::new(19, 0, 0, 0x80).into(),
-            // Air: 20..25, top color: 25, unexposed solid: 26..=63
+            VxlColor::new(16, 160, 0, 0x80).into(),
+            // No air, no top colors, solid: 19..=23, bottom colors: 24..=26
+            VxlCompiledSpanHeader {
+                len: 4,
+                top_color_start: 19,
+                top_color_end: 18,
+                air_start: 19,
+            }
+            .into(),
+            VxlColor::new(24, 240, 0, 0x80).into(),
+            VxlColor::new(25, 250, 0, 0x80).into(),
+            VxlColor::new(26, 255, 0, 0x80).into(),
+            // Air: 27..31, top colors: 32..=33, unexposed solid: 34..=63
             VxlCompiledSpanHeader {
                 len: 0,
-                top_color_start: 25,
-                top_color_end: 25,
-                air_start: 20,
+                top_color_start: 32,
+                top_color_end: 33,
+                air_start: 27,
             }
             .into(),
-            VxlColor::new(25, 0, 0, 0x80).into(),
+            VxlColor::new(32, 250, 0, 0x80).into(),
+            VxlColor::new(33, 255, 0, 0x80).into(),
         ]
     }
 
@@ -833,116 +953,204 @@ mod tests {
         [None, None, None, None]
     }
 
+    fn full_neighbor() -> VxlSlabColumn {
+        VxlSlabColumn::new(
+            VxlSlabColumnPriority::Support,
+            &[VxlSlab { start: 8, end: 64 }],
+        )
+    }
+
+    fn gapped_neighbor() -> VxlSlabColumn {
+        VxlSlabColumn::new(
+            VxlSlabColumnPriority::Support,
+            &[
+                VxlSlab { start: 9, end: 13 },
+                VxlSlab { start: 16, end: 64 },
+            ],
+        )
+    }
+
     #[test]
     fn span_header_interprets_top_and_bottom_color_runs() {
-        let column = two_span_column();
+        let column = test_column();
         let span = VxlCompiledSpan::new(&column);
 
-        assert_eq!(span.solid_start(), 5);
-        assert_eq!(span.solid_end(), 19);
+        assert_eq!(span.solid_start(), 3);
+        assert_eq!(span.solid_end(), 10);
 
         let top_colors = span.top_colors().unwrap();
-        assert_eq!(top_colors.start, 5);
-        assert_eq!(top_colors.end, 6);
-        assert_eq!(top_colors.at_z(5), VxlColor::new(5, 0, 0, 0x80));
-        assert_eq!(top_colors.at_z(6), VxlColor::new(6, 0, 0, 0x80));
+        assert_eq!(top_colors.start, 3);
+        assert_eq!(top_colors.end, 4);
+        assert_eq!(top_colors.at_z(3), VxlColor::new(3, 30, 0, 0x80));
+        assert_eq!(top_colors.at_z(4), VxlColor::new(4, 40, 0, 0x80));
 
         let bottom_colors = span.bottom_colors().unwrap();
-        assert_eq!(bottom_colors.start, 18);
-        assert_eq!(bottom_colors.end, 19);
-        assert_eq!(bottom_colors.at_z(18), VxlColor::new(18, 0, 0, 0x80));
-        assert_eq!(bottom_colors.at_z(19), VxlColor::new(19, 0, 0, 0x80));
+        assert_eq!(bottom_colors.start, 8);
+        assert_eq!(bottom_colors.end, 10);
+        assert_eq!(bottom_colors.at_z(8), VxlColor::new(8, 80, 0, 0x80));
+        assert_eq!(bottom_colors.at_z(10), VxlColor::new(10, 100, 0, 0x80));
     }
 
     #[test]
     fn voxel_state_inner_distinguishes_air_surface_and_unexposed() {
-        let column = two_span_column();
+        let column = test_column();
 
         assert!(matches!(
-            VxlCompiledRLE::get_voxel_inner(&column, 4),
+            VxlCompiledRLE::get_voxel_inner(&column, 2),
             VxlState::Air
         ));
         assert!(matches!(
-            VxlCompiledRLE::get_voxel_inner(&column, 7),
+            VxlCompiledRLE::get_voxel_inner(&column, 5),
+            VxlState::Unexposed
+        ));
+        assert!(matches!(
+            VxlCompiledRLE::get_voxel_inner(&column, 12),
+            VxlState::Air
+        ));
+        assert!(matches!(
+            VxlCompiledRLE::get_voxel_inner(&column, 18),
             VxlState::Unexposed
         ));
         assert!(matches!(
             VxlCompiledRLE::get_voxel_inner(&column, 22),
-            VxlState::Air
-        ));
-        assert!(matches!(
-            VxlCompiledRLE::get_voxel_inner(&column, 26),
             VxlState::Unexposed
         ));
 
-        match VxlCompiledRLE::get_voxel_inner(&column, 18) {
-            VxlState::Color(actual) => assert_eq!(actual, VxlColor::new(18, 0, 0, 0x80)),
-            _ => panic!("expected bottom surface color at z=18"),
-        }
+        assert_eq!(
+            VxlCompiledRLE::get_voxel_inner(&column, 8),
+            VxlState::Color(VxlColor::new(8, 80, 0, 0x80))
+        );
+        assert_eq!(
+            VxlCompiledRLE::get_voxel_inner(&column, 24),
+            VxlState::Color(VxlColor::new(24, 240, 0, 0x80))
+        );
     }
 
     #[test]
     fn solidity_queries_inner_use_inclusive_z_ranges() {
-        let column = two_span_column();
+        let column = test_column();
 
-        assert!(!VxlCompiledRLE::is_voxel_solid_inner(&column, 4));
-        assert!(VxlCompiledRLE::is_voxel_solid_inner(&column, 5));
+        assert!(!VxlCompiledRLE::is_voxel_solid_inner(&column, 2));
+        assert!(VxlCompiledRLE::is_voxel_solid_inner(&column, 3));
+        assert!(VxlCompiledRLE::is_voxel_solid_inner(&column, 10));
+        assert!(!VxlCompiledRLE::is_voxel_solid_inner(&column, 11));
+        assert!(VxlCompiledRLE::is_voxel_solid_inner(&column, 16));
         assert!(VxlCompiledRLE::is_voxel_solid_inner(&column, 19));
-        assert!(!VxlCompiledRLE::is_voxel_solid_inner(&column, 20));
+        assert!(!VxlCompiledRLE::is_voxel_solid_inner(&column, 27));
         assert!(VxlCompiledRLE::is_voxel_solid_inner(&column, 25));
 
-        assert!(!VxlCompiledRLE::any_voxel_solid_inner(&column, 0, 4));
-        assert!(VxlCompiledRLE::any_voxel_solid_inner(&column, 4, 5));
-        assert!(VxlCompiledRLE::any_voxel_solid_inner(&column, 19, 20));
-        assert!(!VxlCompiledRLE::any_voxel_solid_inner(&column, 20, 24));
+        assert!(!VxlCompiledRLE::any_voxel_solid_inner(&column, 0, 2));
+        assert!(VxlCompiledRLE::any_voxel_solid_inner(&column, 2, 3));
+        assert!(VxlCompiledRLE::any_voxel_solid_inner(&column, 10, 11));
+        assert!(!VxlCompiledRLE::any_voxel_solid_inner(&column, 11, 13));
+        assert!(VxlCompiledRLE::any_voxel_solid_inner(&column, 21, 22));
 
-        assert!(VxlCompiledRLE::any_voxel_empty_inner(&column, 0, 4));
-        assert!(VxlCompiledRLE::any_voxel_empty_inner(&column, 19, 20));
-        assert!(!VxlCompiledRLE::any_voxel_empty_inner(&column, 5, 19));
-        assert!(!VxlCompiledRLE::any_voxel_empty_inner(&column, 25, 63));
+        assert!(VxlCompiledRLE::any_voxel_empty_inner(&column, 0, 2));
+        assert!(VxlCompiledRLE::any_voxel_empty_inner(&column, 10, 11));
+        assert!(!VxlCompiledRLE::any_voxel_empty_inner(&column, 3, 10));
+        assert!(!VxlCompiledRLE::any_voxel_empty_inner(&column, 16, 18));
+        assert!(!VxlCompiledRLE::any_voxel_empty_inner(&column, 22, 26));
+        assert!(!VxlCompiledRLE::any_voxel_empty_inner(&column, 32, 63));
     }
 
     #[test]
     fn populate_slabs_inner_recovers_solid_ranges() {
-        let column = two_span_column();
+        let column = test_column();
         let mut slabs = VxlSlabColumn::empty(VxlSlabColumnPriority::Support);
 
         VxlCompiledRLE::populate_slabs_inner(&column, &mut slabs);
 
-        assert_eq!(slabs.len(), 2);
-        assert_eq!(slabs.slabs()[0].start, 5);
-        assert_eq!(slabs.slabs()[0].end, 20);
-        assert_eq!(slabs.slabs()[1].start, 25);
-        assert_eq!(slabs.slabs()[1].end, 64);
+        assert_eq!(slabs.len(), 3);
+        assert_eq!(slabs.slabs()[0].start, 3);
+        assert_eq!(slabs.slabs()[0].end, 11);
+        assert_eq!(slabs.slabs()[1].start, 16);
+        assert_eq!(slabs.slabs()[1].end, 27);
+        assert_eq!(slabs.slabs()[2].start, 32);
+        assert_eq!(slabs.slabs()[2].end, 64);
     }
 
     #[test]
     fn get_floor_z_inner_returns_first_solid_at_or_below_z() {
-        let column = two_span_column();
+        let column = test_column();
 
-        assert_eq!(VxlCompiledRLE::get_floor_z_inner(&column, 0), 5);
-        assert_eq!(VxlCompiledRLE::get_floor_z_inner(&column, 5), 5);
-        assert_eq!(VxlCompiledRLE::get_floor_z_inner(&column, 20), 25);
-        assert_eq!(VxlCompiledRLE::get_floor_z_inner(&column, 25), 25);
+        assert_eq!(VxlCompiledRLE::get_floor_z_inner(&column, 0), 3);
+        assert_eq!(VxlCompiledRLE::get_floor_z_inner(&column, 3), 3);
+        assert_eq!(VxlCompiledRLE::get_floor_z_inner(&column, 11), 16);
+        assert_eq!(VxlCompiledRLE::get_floor_z_inner(&column, 19), 19);
+        assert_eq!(VxlCompiledRLE::get_floor_z_inner(&column, 27), 32);
+        assert_eq!(VxlCompiledRLE::get_floor_z_inner(&column, 32), 32);
         assert_eq!(VxlCompiledRLE::get_floor_z_inner(&column, 64), 64);
     }
 
     #[test]
     fn compile_get_column_color_runs_collects_runs_in_z_order() {
-        let column = two_span_column();
+        let column = test_column();
         let mut runs = ColorRunVec::new();
 
         VxlCompiledRLE::compile_get_column_color_runs(&column, &mut runs);
 
-        assert_eq!(runs.len(), 3);
-        assert_eq!((runs[0].start, runs[0].end), (5, 6));
-        assert_eq!((runs[1].start, runs[1].end), (18, 19));
-        assert_eq!((runs[2].start, runs[2].end), (25, 25));
+        assert_eq!(runs.len(), 5);
+        assert_eq!((runs[0].start, runs[0].end), (3, 4));
+        assert_eq!((runs[1].start, runs[1].end), (8, 10));
+        assert_eq!((runs[2].start, runs[2].end), (16, 16));
+        assert_eq!((runs[3].start, runs[3].end), (24, 26));
+        assert_eq!((runs[4].start, runs[4].end), (32, 33));
+    }
+
+    #[test]
+    fn varied_column_handles_zero_bottom_color_run() {
+        let column = test_column();
+        let first = VxlCompiledSpan::new(&column);
+        let second = VxlCompiledSpan::new(&column[first.header.len as usize..]);
+        let third =
+            VxlCompiledSpan::new(&column[first.header.len as usize + second.header.len as usize..]);
+
+        assert_eq!(first.solid_start(), 3);
+        assert_eq!(first.solid_end(), 10);
+        assert_eq!(second.solid_start(), 16);
+        assert_eq!(second.solid_end(), 18);
+        assert!(second.bottom_colors().is_none());
+        assert_eq!(third.solid_start(), 19);
+        assert_eq!(third.solid_end(), 26);
+        assert!(third.top_colors().is_none());
+        assert_eq!(third.bottom_colors().unwrap().start, 24);
+        assert_eq!(third.bottom_colors().unwrap().end, 26);
+
+        assert!(matches!(
+            VxlCompiledRLE::get_voxel_inner(&column, 15),
+            VxlState::Air
+        ));
+        assert_eq!(
+            VxlCompiledRLE::get_voxel_inner(&column, 16),
+            VxlState::Color(VxlColor::new(16, 160, 0, 0x80))
+        );
+        assert!(matches!(
+            VxlCompiledRLE::get_voxel_inner(&column, 18),
+            VxlState::Unexposed
+        ));
+        assert!(matches!(
+            VxlCompiledRLE::get_voxel_inner(&column, 19),
+            VxlState::Unexposed
+        ));
+        assert_eq!(
+            VxlCompiledRLE::get_voxel_inner(&column, 24),
+            VxlState::Color(VxlColor::new(24, 240, 0, 0x80))
+        );
+
+        let mut runs = ColorRunVec::new();
+        VxlCompiledRLE::compile_get_column_color_runs(&column, &mut runs);
+
+        assert_eq!(runs.len(), 5);
+        assert_eq!((runs[0].start, runs[0].end), (3, 4));
+        assert_eq!((runs[1].start, runs[1].end), (8, 10));
+        assert_eq!((runs[2].start, runs[2].end), (16, 16));
+        assert_eq!((runs[3].start, runs[3].end), (24, 26));
+        assert_eq!((runs[4].start, runs[4].end), (32, 33));
     }
 
     #[test]
     fn compile_column_inner_uses_old_colors_for_matching_surface_z() {
-        let old_column = single_span_column();
+        let old_column = test_column();
         let new_slabs = VxlSlabColumn::new(
             VxlSlabColumnPriority::Support,
             &[VxlSlab { start: 8, end: 64 }],
@@ -965,15 +1173,16 @@ mod tests {
 
         let span = VxlCompiledSpan::new(new_column);
         let colors = span.top_colors().unwrap();
-        assert_eq!(colors.at_z(8), VxlColor::new(255, 0, 255, 0x80));
-        assert_eq!(colors.at_z(10), VxlColor::new(10, 0, 0, 0x80));
-        assert_eq!(colors.at_z(12), VxlColor::new(12, 0, 0, 0x80));
+        assert_eq!(colors.at_z(8), VxlColor::new(8, 80, 0, 0x80));
+        assert_eq!(colors.at_z(10), VxlColor::new(10, 100, 0, 0x80));
+        assert_eq!(colors.at_z(12), VxlColor::new(255, 0, 255, 0x80));
+        assert_eq!(colors.at_z(16), VxlColor::new(16, 160, 0, 0x80));
         assert_eq!(colors.at_z(13), VxlColor::new(255, 0, 255, 0x80));
     }
 
     #[test]
     fn compile_column_inner_splits_around_air_gap_after_modification() {
-        let old_column = single_span_column();
+        let old_column = test_column();
         let new_slabs = VxlSlabColumn::new(
             VxlSlabColumnPriority::Support,
             &[
@@ -1009,8 +1218,70 @@ mod tests {
             VxlState::Air
         ));
         match VxlCompiledRLE::get_voxel_inner(new_column, 10) {
-            VxlState::Color(actual) => assert_eq!(actual, VxlColor::new(10, 0, 0, 0x80)),
+            VxlState::Color(actual) => assert_eq!(actual, VxlColor::new(10, 100, 0, 0x80)),
             _ => panic!("expected old color to be preserved at z=10"),
         }
+    }
+
+    #[test]
+    fn compile_column_inner_uses_neighbor_solidity_to_limit_surface_colors() {
+        let old_column = test_column();
+        let new_slabs = VxlSlabColumn::new(
+            VxlSlabColumnPriority::Support,
+            &[VxlSlab { start: 8, end: 64 }],
+        );
+        let full_north = full_neighbor();
+        let full_south = full_neighbor();
+        let full_east = full_neighbor();
+        let gapped_west = gapped_neighbor();
+        let neighbors = [
+            Some(&full_north),
+            Some(&full_south),
+            Some(&gapped_west),
+            Some(&full_east),
+        ];
+        let mut new_column = vec![0; MAX_VERTICAL_STACK * VxlCompiledSpan::MIN_WORDS + 1];
+
+        let len = VxlCompiledRLE::compile_column_inner(
+            &new_slabs,
+            neighbors,
+            &mut new_column,
+            &old_column,
+        );
+
+        let new_column = &new_column[..len];
+        let first = header_at(new_column, 0);
+        let second = header_at(new_column, first.len as usize);
+
+        assert_eq!(first.len, 5);
+        assert_eq!(first.top_color_start, 8);
+        assert_eq!(first.top_color_end, 8);
+        assert_eq!(first.air_start, 0);
+
+        let first_span = VxlCompiledSpan::new(new_column);
+        let top_colors = first_span.top_colors().unwrap();
+        let bottom_colors = first_span.bottom_colors().unwrap();
+        assert_eq!(top_colors.at_z(8), VxlColor::new(8, 80, 0, 0x80));
+        assert_eq!((bottom_colors.start, bottom_colors.end), (13, 15));
+        assert_eq!(bottom_colors.at_z(13), VxlColor::new(255, 0, 255, 0x80));
+        assert_eq!(bottom_colors.at_z(15), VxlColor::new(255, 0, 255, 0x80));
+
+        assert!(second.is_last_span());
+        assert_eq!(second.top_color_start, 16);
+        assert_eq!(second.top_color_end, 15);
+        assert_eq!(second.air_start, 16);
+
+        assert!(matches!(
+            VxlCompiledRLE::get_voxel_inner(new_column, 12),
+            VxlState::Unexposed
+        ));
+        assert_eq!(
+            VxlCompiledRLE::get_voxel_inner(new_column, 14),
+            VxlState::Color(VxlColor::new(255, 0, 255, 0x80))
+        );
+        assert!(matches!(
+            VxlCompiledRLE::get_voxel_inner(new_column, 16),
+            VxlState::Unexposed
+        ));
     }
 }
