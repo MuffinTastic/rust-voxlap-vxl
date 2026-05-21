@@ -3,7 +3,9 @@ use std::{io, ops::RangeInclusive};
 use smallvec::SmallVec;
 
 use crate::{
-    MAX_VERTICAL_STACK, MAXZDIM, VSID, VxlColor, VxlSet, VxlState, arena::{VXL_WORD_SIZE, VxlArena, VxlArenaSpanRangePacked, VxlData}, slab::{VxlSlab, VxlSlabColumn, VxlSlabScanner}
+    MAX_VERTICAL_STACK, MAXZDIM, VSID, VxlColor, VxlColorSet, VxlState,
+    arena::{VXL_WORD_SIZE, VxlArena, VxlArenaSpanRangePacked, VxlData},
+    slab::{VxlSlab, VxlSlabColumn, VxlSlabScanner},
 };
 
 type VxlCompiledColumns = [VxlArenaSpanRangePacked; VSID * VSID];
@@ -14,10 +16,9 @@ pub struct VxlCompiledRLE {
 }
 
 impl VxlCompiledRLE {
-    // Initialize 
-    pub fn new_flat_at_z(set: &VxlSet, z: i32) -> Self {
+    // Initialize
+    pub fn new_flat_at_z(color_set: &VxlColorSet, z: i32) -> Self {
         assert!((0..MAXZDIM as i32 - 1).contains(&z));
-        assert!(!matches!(set, VxlSet::Air), "VxlCompiledRLE can't create voxel volume with air");
 
         let mut arena = VxlArena::new();
         let mut columns = unsafe { Box::<VxlCompiledColumns>::new_zeroed().assume_init() };
@@ -26,11 +27,10 @@ impl VxlCompiledRLE {
             let x = (i % VSID) as i32;
             let y = (i / VSID) as i32;
 
-            let color = match set {
-                VxlSet::ColorFunc(func) => func(x, y, z),
-                VxlSet::Color(vxl_color) => *vxl_color,
-                VxlSet::Air => unreachable!(),
-            }; 
+            let color = match color_set {
+                VxlColorSet::ColorFunc(func) => func(x, y, z),
+                VxlColorSet::Color(vxl_color) => *vxl_color,
+            };
 
             let column_data: [VxlData; 2] = [
                 VxlCompiledSpanHeader {
@@ -38,8 +38,9 @@ impl VxlCompiledRLE {
                     top_color_start: (MAXZDIM as u8) - 1,
                     top_color_end: (MAXZDIM as u8) - 1,
                     air_start: 0,
-                }.into(),
-                color.into()
+                }
+                .into(),
+                color.into(),
             ];
 
             *column = arena.alloc(&column_data).into();
@@ -49,7 +50,10 @@ impl VxlCompiledRLE {
     }
 
     pub fn new_from_data(data: &[u8]) -> Self {
-        assert!(data.len() > VXL_WORD_SIZE * VSID * VSID * 2, "not enough data for a valid map");
+        assert!(
+            data.len() > VXL_WORD_SIZE * VSID * VSID * 2,
+            "not enough data for a valid map"
+        );
 
         let mut arena = VxlArena::new();
         let mut columns = unsafe { Box::<VxlCompiledColumns>::new_zeroed().assume_init() };
@@ -80,24 +84,33 @@ impl VxlCompiledRLE {
     pub fn write_columns<W: io::Write>(&self, writer: &mut W) -> Result<(), io::Error> {
         for column in self.columns.iter() {
             let data = self.arena.get_bytes(column.unpack());
-            writer.write(data)?;
+            writer.write_all(data)?;
         }
 
         Ok(())
     }
 
-    pub fn write_column<W: io::Write>(&self, writer: &mut W, x: i32, y: i32) -> Result<(), io::Error> {
+    pub fn write_column<W: io::Write>(
+        &self,
+        writer: &mut W,
+        x: i32,
+        y: i32,
+    ) -> Result<(), io::Error> {
         let column_range = self.columns[Self::get_index(x, y)];
         let data = self.arena.get_bytes(column_range.unpack());
-        writer.write(data)?;
+        writer.write_all(data)?;
 
         Ok(())
     }
 
-    pub fn write_column_index<W: io::Write>(&self, writer: &mut W, i: usize) -> Result<(), io::Error> {
+    pub fn write_column_index<W: io::Write>(
+        &self,
+        writer: &mut W,
+        i: usize,
+    ) -> Result<(), io::Error> {
         let column_range = self.columns[i];
         let data = self.arena.get_bytes(column_range.unpack());
-        writer.write(data)?;
+        writer.write_all(data)?;
 
         Ok(())
     }
@@ -347,6 +360,7 @@ impl VxlCompiledRLE {
         y: i32,
         slab_column: &VxlSlabColumn,
         slab_neighbors: [Option<&VxlSlabColumn>; 4],
+        color_set: &VxlColorSet,
     ) {
         assert!(
             slab_column.len() != 0,
@@ -364,7 +378,15 @@ impl VxlCompiledRLE {
             // We'll need the range later for realloc so this access is split
             let old_column = self.arena.get(old_column_range.unpack());
 
-            Self::compile_column_inner(slab_column, slab_neighbors, &mut new_column, old_column)
+            Self::compile_column_inner(
+                slab_column,
+                slab_neighbors,
+                &mut new_column,
+                old_column,
+                x,
+                y,
+                color_set,
+            )
         };
 
         let new_column_range = self
@@ -379,6 +401,9 @@ impl VxlCompiledRLE {
         slab_neighbors: [Option<&VxlSlabColumn>; 4],
         new_column: &mut [VxlData],
         old_column: &[VxlData],
+        x: i32,
+        y: i32,
+        color_set: &VxlColorSet,
     ) -> usize {
         // Grab existing color data
         let mut old_color_runs: ColorRunVec<'_> = SmallVec::new();
@@ -431,7 +456,10 @@ impl VxlCompiledRLE {
                             &mut cursor,
                             &mut old_color_run_cursor,
                             &old_color_runs,
+                            x,
+                            y,
                             z,
+                            color_set,
                         );
 
                         z += 1;
@@ -481,7 +509,10 @@ impl VxlCompiledRLE {
                             &mut cursor,
                             &mut old_color_run_cursor,
                             &old_color_runs,
+                            x,
+                            y,
                             z,
+                            color_set,
                         );
 
                         z += 1;
@@ -602,21 +633,24 @@ impl VxlCompiledRLE {
         //      |^
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn compile_write_color(
         new_column: &mut [VxlData],
         cursor: &mut usize,
         color_run_cursor: &mut usize,
         color_runs: &ColorRunVec,
+        x: i32,
+        y: i32,
         z: i32,
+        color_set: &VxlColorSet,
     ) {
-        let color = Self::compile_get_old_color(color_run_cursor, color_runs, z);
-        let color = color.unwrap_or(VxlColor {
-            // PLACEHOLDER - will call a function later
-            b: 255,
-            g: 0,
-            r: 255,
-            shade: 0x80,
-        });
+        let color =
+            Self::compile_get_old_color(color_run_cursor, color_runs, z).unwrap_or_else(|| {
+                match color_set {
+                    VxlColorSet::ColorFunc(func) => func(x, y, z),
+                    VxlColorSet::Color(vxl_color) => *vxl_color,
+                }
+            });
 
         let write: &mut VxlColor = bytemuck::cast_mut(&mut new_column[*cursor]);
         *write = color;
@@ -1157,11 +1191,16 @@ mod tests {
         );
         let mut new_column = vec![0; MAX_VERTICAL_STACK * VxlCompiledSpan::MIN_WORDS + 1];
 
+        let color_set = VxlColorSet::Color(VxlColor::new(1, 2, 3, 4));
+
         let len = VxlCompiledRLE::compile_column_inner(
             &new_slabs,
             all_empty_neighbors(),
             &mut new_column,
             &old_column,
+            0,
+            0,
+            &color_set,
         );
 
         let new_column = &new_column[..len];
@@ -1175,9 +1214,9 @@ mod tests {
         let colors = span.top_colors().unwrap();
         assert_eq!(colors.at_z(8), VxlColor::new(8, 80, 0, 0x80));
         assert_eq!(colors.at_z(10), VxlColor::new(10, 100, 0, 0x80));
-        assert_eq!(colors.at_z(12), VxlColor::new(255, 0, 255, 0x80));
+        assert_eq!(colors.at_z(12), VxlColor::new(1, 2, 3, 4));
         assert_eq!(colors.at_z(16), VxlColor::new(16, 160, 0, 0x80));
-        assert_eq!(colors.at_z(13), VxlColor::new(255, 0, 255, 0x80));
+        assert_eq!(colors.at_z(13), VxlColor::new(1, 2, 3, 4));
     }
 
     #[test]
@@ -1192,11 +1231,16 @@ mod tests {
         );
         let mut new_column = vec![0; MAX_VERTICAL_STACK * VxlCompiledSpan::MIN_WORDS + 1];
 
+        let color_set = VxlColorSet::Color(VxlColor::new(1, 2, 3, 4));
+
         let len = VxlCompiledRLE::compile_column_inner(
             &new_slabs,
             all_empty_neighbors(),
             &mut new_column,
             &old_column,
+            0,
+            0,
+            &color_set,
         );
 
         let new_column = &new_column[..len];
@@ -1242,11 +1286,16 @@ mod tests {
         ];
         let mut new_column = vec![0; MAX_VERTICAL_STACK * VxlCompiledSpan::MIN_WORDS + 1];
 
+        let color_set = VxlColorSet::Color(VxlColor::new(1, 2, 3, 4));
+
         let len = VxlCompiledRLE::compile_column_inner(
             &new_slabs,
             neighbors,
             &mut new_column,
             &old_column,
+            0,
+            0,
+            &color_set,
         );
 
         let new_column = &new_column[..len];
@@ -1263,8 +1312,8 @@ mod tests {
         let bottom_colors = first_span.bottom_colors().unwrap();
         assert_eq!(top_colors.at_z(8), VxlColor::new(8, 80, 0, 0x80));
         assert_eq!((bottom_colors.start, bottom_colors.end), (13, 15));
-        assert_eq!(bottom_colors.at_z(13), VxlColor::new(255, 0, 255, 0x80));
-        assert_eq!(bottom_colors.at_z(15), VxlColor::new(255, 0, 255, 0x80));
+        assert_eq!(bottom_colors.at_z(13), VxlColor::new(1, 2, 3, 4));
+        assert_eq!(bottom_colors.at_z(15), VxlColor::new(1, 2, 3, 4));
 
         assert!(second.is_last_span());
         assert_eq!(second.top_color_start, 16);
@@ -1277,7 +1326,7 @@ mod tests {
         ));
         assert_eq!(
             VxlCompiledRLE::get_voxel_inner(new_column, 14),
-            VxlState::Color(VxlColor::new(255, 0, 255, 0x80))
+            VxlState::Color(VxlColor::new(1, 2, 3, 4))
         );
         assert!(matches!(
             VxlCompiledRLE::get_voxel_inner(new_column, 16),

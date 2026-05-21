@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use crate::{MAX_VERTICAL_STACK, MAXZDIM, VSID, VxlDirection, compiled::VxlCompiledRLE};
+use crate::{MAX_VERTICAL_STACK, MAXZDIM, VSID, VxlColorSet, VxlDirection, compiled::VxlCompiledRLE};
 
 pub type VxlSlabNeighbors<'c> = [(i32, i32, Option<&'c VxlSlabColumn>); 4];
 
@@ -29,6 +29,7 @@ impl VxlSlabCache {
         mut x_end: i32,
         mut y_start: i32,
         mut y_end: i32,
+        color_set: &'c VxlColorSet,
     ) -> VxlSlabCacheCtx<'c, T> {
         x_start = x_start.max(0);
         x_end = x_end.min(VSID as i32);
@@ -44,6 +45,7 @@ impl VxlSlabCache {
         let mut ctx = VxlSlabCacheCtx {
             columns: self.columns.as_mut_slice(),
             compiled,
+            color_set,
             base_slot: 0,
             edit_x_start: x_start,
             edit_x_end: x_end,
@@ -68,7 +70,8 @@ pub(crate) trait VxlRLETarget {
         x: i32,
         y: i32,
         slab_column: &VxlSlabColumn,
-        slab_neighbors: [Option<&VxlSlabColumn>; 4]
+        slab_neighbors: [Option<&VxlSlabColumn>; 4],
+        color_set: &VxlColorSet,
     );
 }
 
@@ -82,9 +85,10 @@ impl VxlRLETarget for VxlCompiledRLE {
         x: i32,
         y: i32,
         slab_column: &VxlSlabColumn,
-        slab_neighbors: [Option<&VxlSlabColumn>; 4]
+        slab_neighbors: [Option<&VxlSlabColumn>; 4],
+        color_set: &VxlColorSet,
     ) {
-        self.recompile_column(x, y, slab_column, slab_neighbors);
+        self.recompile_column(x, y, slab_column, slab_neighbors, color_set);
     }
 }
 
@@ -99,7 +103,7 @@ impl VxlRLETarget for VxlCompiledRLE {
 /// let mut ctx = self.slab_cache.start_edits(&mut self.compiled, x_start, x_end, y_start, y_end);
 ///
 /// for y in y_start..=y_end {
-///     for x in x_start..=y_end {
+///     for x in x_start..=x_end {
 ///         if let Some(column) = ctx.edit_column(x) {
 ///             column.insert(VxlSlab {
 ///                 start: 0,
@@ -116,6 +120,7 @@ impl VxlRLETarget for VxlCompiledRLE {
 pub(crate) struct VxlSlabCacheCtx<'c, T: VxlRLETarget> {
     columns: &'c mut [Option<VxlSlabColumn>],
     compiled: &'c mut T,
+    color_set: &'c VxlColorSet,
 
     base_slot: usize,
 
@@ -281,7 +286,7 @@ impl<'c, T: VxlRLETarget> VxlSlabCacheCtx<'c, T> {
             // Do it
 
             self.compiled
-                .recompile_column(flush_x, flush_y, column, neighbors);
+                .recompile_column(flush_x, flush_y, column, neighbors, self.color_set);
 
             // I don't think this is even necessary, rows only get flushed once and then the cache advances
             // But just to be sure...
@@ -617,7 +622,9 @@ impl<'c> VxlSlabScanner<'c> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::VxlColor;
+
+use super::*;
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct RecompileCall {
@@ -661,6 +668,7 @@ mod tests {
             y: i32,
             slab_column: &VxlSlabColumn,
             slab_neighbors: [Option<&VxlSlabColumn>; 4],
+            _color_set: &VxlColorSet
         ) {
             self.recompile_calls.push(RecompileCall {
                 x,
@@ -693,8 +701,10 @@ mod tests {
             .with_source(9, 10, &[(12, 14)])
             .with_source(11, 10, &[(50, 54)]);
 
+        let color_set = VxlColorSet::Color(VxlColor::new(1, 2, 3, 4));
+
         {
-            let mut ctx = cache.start_edits(&mut target, 10, 10, 10, 10);
+            let mut ctx = cache.start_edits(&mut target, 10, 10, 10, 10, &color_set);
             let column = ctx.edit_column(10).expect("edit column should load");
             column.insert(VxlSlab { start: 24, end: 36 });
 
@@ -732,8 +742,10 @@ mod tests {
         let mut cache = VxlSlabCache::new();
         let mut target = MockRleTarget::default().with_source(5, 7, &[(10, 12)]);
 
+        let color_set = VxlColorSet::Color(VxlColor::new(1, 2, 3, 4));
+
         {
-            let mut ctx = cache.start_edits(&mut target, 5, 6, 7, 7);
+            let mut ctx = cache.start_edits(&mut target, 5, 6, 7, 7, &color_set);
 
             assert!(ctx.edit_column(4).is_none());
             assert!(ctx.edit_column(7).is_none());

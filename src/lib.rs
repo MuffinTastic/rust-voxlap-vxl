@@ -2,9 +2,11 @@ mod arena;
 mod compiled;
 mod slab;
 
-use std::ops::{Range, RangeInclusive};
-
-use crate::{arena::VxlData, compiled::VxlCompiledRLE, slab::{VxlSlab, VxlSlabCache}};
+use crate::{
+    arena::VxlData,
+    compiled::VxlCompiledRLE,
+    slab::{VxlSlab, VxlSlabCache},
+};
 
 // ----- //
 
@@ -29,13 +31,24 @@ pub struct VxlMap {
 }
 
 impl VxlMap {
-    pub fn build() -> VxlMapBuilder {
-        let compiled = VxlCompiledRLE::new();
+    pub fn new_flat_at_z(set: &VxlColorSet, z: i32) -> Self {
+        let compiled = VxlCompiledRLE::new_flat_at_z(set, z);
         let slab_cache = VxlSlabCache::new();
 
-        let map = Self { compiled, slab_cache };
+        Self {
+            compiled,
+            slab_cache,
+        }
+    }
 
-        VxlMapBuilder { map }
+    pub fn new_from_data(data: &[u8]) -> Self {
+        let compiled = VxlCompiledRLE::new_from_data(data);
+        let slab_cache = VxlSlabCache::new();
+
+        Self {
+            compiled,
+            slab_cache,
+        }
     }
 
     /// Checks if a given voxel is solid.
@@ -63,22 +76,39 @@ impl VxlMap {
         self.compiled.get_voxel(x, y, z)
     }
 
-    fn test(&mut self) {
+    pub fn set_rect(
+        &mut self,
+        x_start: i32,
+        x_end: i32,
+        y_start: i32,
+        y_end: i32,
+        z_start: i32,
+        z_end: i32,
+        set: Option<&VxlColorSet>,
+    ) {
+        let color_set = set.unwrap_or(&VxlColorSet::DEFAULT);
 
-        let x_start = 0;
-        let x_end = 32;
-        let y_start = 0;
-        let y_end = 32;
+        let mut ctx = self.slab_cache.start_edits(
+            &mut self.compiled,
+            x_start,
+            x_end,
+            y_start,
+            y_end,
+            color_set,
+        );
 
-        let mut ctx = self.slab_cache.start_edits(&mut self.compiled, x_start, x_end, y_start, y_end);
+        let slab = VxlSlab {
+            start: z_start as u8,
+            end: z_end as u8 + 1,
+        };
 
-        for y in y_start..=y_end {
+        for _y in y_start..=y_end {
             for x in x_start..=y_end {
                 if let Some(column) = ctx.edit_column(x) {
-                    column.insert(VxlSlab {
-                        start: 0,
-                        end: 32,
-                    });
+                    match set.is_some() {
+                        true => column.insert(slab),
+                        false => column.remove(slab),
+                    }
                 }
             }
 
@@ -86,25 +116,6 @@ impl VxlMap {
         }
 
         ctx.finish();
-    }
-
-    fn color_func(x: i32, y: i32, z: i32) -> VxlColor {
-        VxlColor {
-            b: 0,
-            g: 0,
-            r: 0,
-            shade: 0,
-        }
-    }
-}
-
-pub struct VxlMapBuilder {
-    map: VxlMap,
-}
-
-impl VxlMapBuilder {
-    pub fn finish(self) -> VxlMap {
-        self.map
     }
 }
 
@@ -126,7 +137,7 @@ impl VxlColor {
         assert!(std::mem::align_of::<Self>() <= std::mem::align_of::<VxlData>());
     };
 
-    pub fn new(r: u8, g: u8, b: u8, shade: u8) -> Self {
+    pub const fn new(r: u8, g: u8, b: u8, shade: u8) -> Self {
         VxlColor { b, g, r, shade }
     }
 }
@@ -152,16 +163,17 @@ pub enum VxlState {
     Color(VxlColor),
 }
 
-pub enum VxlSet {
-    Air,
+pub enum VxlColorSet {
     ColorFunc(Box<dyn Fn(i32, i32, i32) -> VxlColor>),
     Color(VxlColor),
 }
 
-impl VxlSet {
-    pub fn color_func<F>(color_func: F)
-    -> Self
-    where F: Fn(i32, i32, i32) -> VxlColor + 'static
+impl VxlColorSet {
+    const DEFAULT: VxlColorSet = VxlColorSet::Color(VxlColor::new(0, 0, 0, 0));
+
+    pub fn color_func<F>(color_func: F) -> Self
+    where
+        F: Fn(i32, i32, i32) -> VxlColor + 'static,
     {
         let boxed_func = Box::new(color_func);
         Self::ColorFunc(boxed_func)
@@ -178,12 +190,7 @@ pub enum VxlDirection {
 }
 
 impl VxlDirection {
-    pub const ARRAY: [VxlDirection; 4] = [
-        Self::North,
-        Self::South,
-        Self::West,
-        Self::East,
-    ];
+    pub const ARRAY: [VxlDirection; 4] = [Self::North, Self::South, Self::West, Self::East];
 
     pub fn from_offset(x: i32, y: i32) -> Option<Self> {
         match (x, y) {
@@ -191,7 +198,7 @@ impl VxlDirection {
             (0, 1) => Some(Self::South),
             (-1, 0) => Some(Self::West),
             (1, 0) => Some(Self::East),
-            _ => None
+            _ => None,
         }
     }
 }
