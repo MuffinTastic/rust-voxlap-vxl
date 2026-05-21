@@ -20,7 +20,6 @@ fn help() {
     println!();
     println!("Available commands:");
     println!("- mapgen");
-    println!("- ");
 }
 
 fn mapgen() {
@@ -52,13 +51,22 @@ fn mapgen() {
 
     for _ in 0..2048 {
         let solid = rng.random_bool(0.5);
-        
+
         let x_start = rng.random_range(0..voxlap_vxl::VSID) as i32;
         let y_start = rng.random_range(0..voxlap_vxl::VSID) as i32;
         let z_start = rng.random_range(0..voxlap_vxl::MAXZDIM) as i32;
-        let x_end = i32::min(x_start + rng.random_range(0..32) as i32, voxlap_vxl::VSID as i32);
-        let y_end = i32::min(y_start + rng.random_range(0..32) as i32, voxlap_vxl::VSID as i32);
-        let z_end = i32::min(z_start + rng.random_range(0..32) as i32, voxlap_vxl::MAXZDIM as i32);
+        let x_end = i32::min(
+            x_start + rng.random_range(0..32) as i32,
+            voxlap_vxl::VSID as i32,
+        );
+        let y_end = i32::min(
+            y_start + rng.random_range(0..32) as i32,
+            voxlap_vxl::VSID as i32,
+        );
+        let z_end = i32::min(
+            z_start + rng.random_range(0..32) as i32,
+            voxlap_vxl::MAXZDIM as i32,
+        );
 
         map.set_rect(
             x_start, x_end, y_start, y_end, z_start, z_end, &color_set, solid,
