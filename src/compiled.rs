@@ -556,7 +556,10 @@ impl VxlCompiledRLE {
 
         let side_exposed = neighbor_scanners
             .iter_mut()
-            .any(|o| !o.as_mut().map(|n| n.is_solid(z)).unwrap_or(true));
+            .any(|o| !o.as_mut().map(|n| n.is_solid(z)).unwrap_or({
+                // Ace of Spades' version of VOXLAP treats the edges of the map as empty columns
+                false
+            }));
 
         bottom_exposed || side_exposed
     }
