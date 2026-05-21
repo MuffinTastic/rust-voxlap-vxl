@@ -301,51 +301,15 @@ impl VxlCompiledRLE {
         Self::compile_get_column_color_runs(old_column, &mut old_color_runs);
 
         // Avoids doing the old color search from zero every time
-        let mut old_color_slab_i = 0;
+        let mut old_color_run_cursor = 0;
 
         let slabs = slab_column.slabs();
         let mut neighbor_scanners = slab_neighbors.map(|n| n.map(VxlSlabScanner::new));
 
         let mut z = slabs[0].start as i32;
 
-        //     let header = VxlCompiledSpanHeader {
-        //         len: if last_span { 0 } else { span_len as u8 },
-        //         top_color_start: slab.start,
-        //         top_color_end: top_color_end_z,
-        //         air_start,
-        //     };
-
         let mut header_cursor = 0;
         let mut cursor = header_cursor + 1;
-
-        let write_header = |out: &mut [VxlWord],
-                            header_cursor: &mut usize,
-                            cursor: &mut usize,
-                            mut header: VxlCompiledSpanHeader,
-                            column_end: bool| {
-            // Write to header position (which is before the colors we wrote)
-            // HCCCC
-            // |    ^
-            let write: &mut VxlCompiledSpanHeader = bytemuck::cast_mut(&mut out[*header_cursor]);
-            header.len = if column_end {
-                0
-            } else {
-                (*cursor - *header_cursor) as u8
-            };
-            *write = header;
-            // Set next header position
-            *header_cursor = *cursor;
-            // Set cursor position past it so colors start after this
-            *cursor += 1;
-            // HCCCCH
-            //      |^
-        };
-
-        let write_color = |out: &mut [VxlWord], cursor: &mut usize, color: VxlColor| {
-            let write: &mut VxlColor = bytemuck::cast_mut(&mut out[*cursor]);
-            *write = color;
-            *cursor += 1;
-        };
 
         let mut slab_iter = slab_column.slabs().iter();
 
@@ -363,47 +327,98 @@ impl VxlCompiledRLE {
             air_start: 0,
         };
 
-        'column: loop {
-            let mut was_top_span = true;
+        #[derive(Debug, Clone, Copy)]
+        enum CompileState {
+            TopColorRun,
+            Unexposed,
+            BottomColorRun,
+            FinishSlab,
+            Exit,
+        }
 
-            'span: loop {
-                // Only write colors for surface voxels
-                while Self::compile_needs_color(slab.end as i32, &mut neighbor_scanners, z) {
-                    let color =
-                        Self::compile_get_old_color(&mut old_color_slab_i, &old_color_runs, z);
-                    let color = color.unwrap_or(VxlColor {
-                        // PLACEHOLDER - will call a function later
-                        b: 255,
-                        g: 0,
-                        r: 255,
-                        shade: 0x80,
-                    });
+        let mut state = CompileState::TopColorRun;
 
-                    write_color(new_column, &mut cursor, color);
-                    z += 1;
+        'compile: loop {
+            match state {
+                CompileState::TopColorRun => {
+                    while Self::compile_needs_color(slab.end as i32, &mut neighbor_scanners, z) {
+                        Self::compile_write_color(
+                            new_column,
+                            &mut cursor,
+                            &mut old_color_run_cursor,
+                            &old_color_runs,
+                            z,
+                        );
 
-                    if z >= slab.end as i32 {
-                        break 'span;
+                        z += 1;
+
+                        if z >= slab.end as i32 {
+                            state = CompileState::FinishSlab;
+                            continue 'compile;
+                        }
                     }
-                }
 
-                // We've reached an unexposed region, figure out how to handle it
-                if was_top_span {
-                    // This is the 'normal' situation
+                    // Top color run has finished and the state machine
+                    // has reached an unexposed interior region
+
                     // - = AIR   S = SURFACE   U = UNEXPOSED
                     // ---SUUU         or         ---SUUUS--
                     //     ^                          ^
-                    was_top_span = false;
+
+                    // Set the end of the top color run appropriately
                     unfinished_header.top_color_end = z as u8 - 1;
-                } else {
+
+                    state = CompileState::Unexposed;
+                }
+                CompileState::Unexposed => {
+                    // Skip past all the unexposed voxels
+                    z = Self::compile_next_possible_surface_z(
+                        slab.end as i32,
+                        &mut neighbor_scanners,
+                        z,
+                    );
+
+                    for neighbor in neighbor_scanners.iter_mut().flatten() {
+                        neighbor.advance_to(z);
+                    }
+
+                    if z == MAXZDIM as i32 - 1 {
+                        // We reached the bottom of the map and there were no more colors to write.
+                        state = CompileState::Exit;
+                        continue 'compile;
+                    }
+
+                    state = CompileState::BottomColorRun;
+                }
+                CompileState::BottomColorRun => {
+                    while Self::compile_needs_color(slab.end as i32, &mut neighbor_scanners, z) {
+                        Self::compile_write_color(
+                            new_column,
+                            &mut cursor,
+                            &mut old_color_run_cursor,
+                            &old_color_runs,
+                            z,
+                        );
+
+                        z += 1;
+
+                        if z >= slab.end as i32 {
+                            state = CompileState::FinishSlab;
+                            continue 'compile;
+                        }
+                    }
+
+                    // Bottom color run has finished and the state machine
+                    // has reached an unexposed interior region
+
                     // This is a situation where we have a stack of spans with no air gaps
                     // - = AIR   S = SURFACE   U = UNEXPOSED
                     // ---SUUSUU       or         ---SUUSUUS-
                     //        ^                          ^
-                    // It needs special treatment
+                    // It needs special treatment...
 
                     // Finish the previous span and start a new one
-                    write_header(
+                    Self::compile_write_header(
                         new_column,
                         &mut header_cursor,
                         &mut cursor,
@@ -420,59 +435,108 @@ impl VxlCompiledRLE {
                         top_color_end: z as u8 - 1,
                         air_start: z as u8,
                     };
-                }
 
-                // Skip past all the unexposed voxels
-                z = Self::compile_next_possible_surface_z(slab.end as i32, &mut neighbor_scanners, z);
-                
-                for neighbor in neighbor_scanners.iter_mut().flatten() {
-                    neighbor.advance_to(z);
+                    state = CompileState::Unexposed;
                 }
+                CompileState::FinishSlab => {
+                    if slab.end as i32 >= MAXZDIM as i32 {
+                        state = CompileState::Exit;
+                        continue 'compile;
+                    }
 
-                if z == MAXZDIM as i32 - 1 {
-                    // We reached the bottom of the map and there were no more colors to write, finish the column
-                    break 'column;
+                    let last_slab = match slab_iter.next() {
+                        Some(new_slab) => {
+                            let last_slab = slab;
+                            slab = new_slab;
+                            last_slab
+                        }
+                        None => {
+                            state = CompileState::Exit;
+                            continue 'compile;
+                        }
+                    };
+
+                    Self::compile_write_header(
+                        new_column,
+                        &mut header_cursor,
+                        &mut cursor,
+                        unfinished_header,
+                        false,
+                    );
+
+                    unfinished_header = VxlCompiledSpanHeader {
+                        len: UNKNOWN,
+                        top_color_start: slab.start,
+                        top_color_end: slab.end - 1,
+                        air_start: last_slab.end,
+                    };
+
+                    // Start next slab
+                    z = slab.start as i32;
+
+                    state = CompileState::TopColorRun;
+                }
+                CompileState::Exit => {
+                    Self::compile_write_header(
+                        new_column,
+                        &mut header_cursor,
+                        &mut cursor,
+                        unfinished_header,
+                        true,
+                    );
+
+                    break 'compile;
                 }
             }
-
-            if slab.end as i32 >= MAXZDIM as i32 {
-                break 'column;
-            }
-
-            let last_slab = match slab_iter.next() {
-                Some(new_slab) => {
-                    let last_slab = slab;
-                    slab = new_slab;
-                    last_slab
-                }
-                None => break 'column,
-            };
-
-            write_header(
-                new_column,
-                &mut header_cursor,
-                &mut cursor,
-                unfinished_header,
-                false,
-            );
-
-            unfinished_header = VxlCompiledSpanHeader {
-                len: UNKNOWN,
-                top_color_start: slab.start,
-                top_color_end: slab.end - 1,
-                air_start: last_slab.end,
-            };
         }
 
-        write_header(
-            new_column,
-            &mut header_cursor,
-            &mut cursor,
-            unfinished_header,
-            true,
-        );
-
         cursor
+    }
+
+    fn compile_write_header(
+        new_column: &mut [VxlWord],
+        header_cursor: &mut usize,
+        cursor: &mut usize,
+        mut header: VxlCompiledSpanHeader,
+        column_end: bool,
+    ) {
+        // Write to header position (which is before the colors we wrote)
+        // HCCCC
+        // |    ^
+        let write: &mut VxlCompiledSpanHeader = bytemuck::cast_mut(&mut new_column[*header_cursor]);
+        header.len = if column_end {
+            0
+        } else {
+            (*cursor - *header_cursor) as u8
+        };
+        *write = header;
+        // Set next header position
+        *header_cursor = *cursor;
+        // Set cursor position past it so colors start after this
+        *cursor += 1;
+        // HCCCCH
+        //      |^
+    }
+
+    fn compile_write_color(
+        new_column: &mut [VxlWord],
+        cursor: &mut usize,
+        color_run_cursor: &mut usize,
+        color_runs: &ColorRunVec,
+        z: i32,
+    ) {
+        let color = Self::compile_get_old_color(color_run_cursor, color_runs, z);
+        let color = color.unwrap_or(VxlColor {
+            // PLACEHOLDER - will call a function later
+            b: 255,
+            g: 0,
+            r: 255,
+            shade: 0x80,
+        });
+
+        let write: &mut VxlColor = bytemuck::cast_mut(&mut new_column[*cursor]);
+        *write = color;
+        *cursor += 1;
     }
 
     fn compile_needs_color(
@@ -490,21 +554,26 @@ impl VxlCompiledRLE {
             z == slab_end - 1
         };
 
-        let side_exposed = neighbor_scanners.iter_mut().any(|o| {
-            !o.as_mut().map(|n| n.is_solid(z)).unwrap_or(true)
-        });
+        let side_exposed = neighbor_scanners
+            .iter_mut()
+            .any(|o| !o.as_mut().map(|n| n.is_solid(z)).unwrap_or(true));
 
         bottom_exposed || side_exposed
     }
 
-    fn compile_next_possible_surface_z(slab_end: i32, neighbor_scanners: &mut [Option<VxlSlabScanner<'_>>; 4], z: i32) -> i32 {
+    fn compile_next_possible_surface_z(
+        slab_end: i32,
+        neighbor_scanners: &mut [Option<VxlSlabScanner<'_>>; 4],
+        z: i32,
+    ) -> i32 {
         let mut next = slab_end - 1;
 
         for neighbor in neighbor_scanners.iter_mut().flatten() {
             if let Some(boundary) = neighbor.next_boundary_from(z)
-                && boundary < next {
-                    next = boundary;
-                }
+                && boundary < next
+            {
+                next = boundary;
+            }
         }
 
         next
