@@ -121,10 +121,9 @@ impl VxlMap {
         y_end: i32,
         z_start: i32,
         z_end: i32,
-        set: Option<&VxlColorSet>,
+        color_set: &VxlColorSet,
+        solid: bool,
     ) {
-        let color_set = set.unwrap_or(&VxlColorSet::DEFAULT);
-
         let mut ctx = self.slab_cache.start_edits(
             &mut self.compiled,
             x_start,
@@ -142,7 +141,7 @@ impl VxlMap {
         for _y in y_start..=y_end {
             for x in x_start..=y_end {
                 if let Some(column) = ctx.edit_column(x) {
-                    match set.is_some() {
+                    match solid {
                         true => column.insert(slab),
                         false => column.remove(slab),
                     }

@@ -1,4 +1,4 @@
-use std::{io, ops::RangeInclusive};
+use std::io;
 
 use smallvec::SmallVec;
 
@@ -18,7 +18,7 @@ pub struct VxlCompiledRLE {
 impl VxlCompiledRLE {
     // Initialize
     pub fn new_flat_at_z(z: i32, color_set: &VxlColorSet) -> Self {
-        assert!((0..MAXZDIM as i32 - 1).contains(&z));
+        assert!((0..MAXZDIM as i32).contains(&z));
 
         let mut arena = VxlArena::new();
         let mut columns = unsafe { Box::<VxlCompiledColumns>::new_zeroed().assume_init() };
@@ -35,8 +35,8 @@ impl VxlCompiledRLE {
             let column_data: [VxlData; 2] = [
                 VxlCompiledSpanHeader {
                     len: 0,
-                    top_color_start: (MAXZDIM as u8) - 1,
-                    top_color_end: (MAXZDIM as u8) - 1,
+                    top_color_start: z as u8,
+                    top_color_end: z as u8,
                     air_start: 0,
                 }
                 .into(),
@@ -374,12 +374,17 @@ impl VxlCompiledRLE {
             "VxlCompiledRLE tried to compile empty slab column"
         );
 
+        let last_slab_end = slab_column.slabs()[slab_column.len() - 1].end;
+        assert!(
+            last_slab_end as usize == MAXZDIM,
+            "VxlCompiledRLE last slab wasn't at world bottom, {last_slab_end}",
+        );
+
         let column_index = Self::get_index(x, y);
         let old_column_range = self.columns[column_index];
 
         // Allocate enough space on the stack for the worst case scenario for the RLE
-        let mut new_column: [VxlData; MAX_VERTICAL_STACK * VxlCompiledSpan::MIN_WORDS + 1] =
-            [Default::default(); _];
+        let mut new_column: [VxlData; MAXZDIM * 2 + 1] = [Default::default(); _];
 
         let new_column_len = {
             // We'll need the range later for realloc so this access is split
@@ -448,7 +453,7 @@ impl VxlCompiledRLE {
             TopColorRun,
             Unexposed,
             BottomColorRun,
-            FinishSlab,
+            FinishSpan,
             Exit,
         }
 
@@ -457,7 +462,7 @@ impl VxlCompiledRLE {
         'compile: loop {
             match state {
                 CompileState::TopColorRun => {
-                    while Self::compile_needs_color(slab.end as i32, &mut neighbor_scanners, z) {
+                    while Self::compile_needs_color(slab, &mut neighbor_scanners, z) {
                         Self::compile_write_color(
                             new_column,
                             &mut cursor,
@@ -472,7 +477,7 @@ impl VxlCompiledRLE {
                         z += 1;
 
                         if z >= slab.end as i32 {
-                            state = CompileState::FinishSlab;
+                            state = CompileState::FinishSpan;
                             continue 'compile;
                         }
                     }
@@ -501,7 +506,7 @@ impl VxlCompiledRLE {
                         neighbor.advance_to(z);
                     }
 
-                    if z == MAXZDIM as i32 - 1 {
+                    if z >= MAXZDIM as i32 - 1 {
                         // We reached the bottom of the map and there were no more colors to write.
                         state = CompileState::Exit;
                         continue 'compile;
@@ -510,7 +515,7 @@ impl VxlCompiledRLE {
                     state = CompileState::BottomColorRun;
                 }
                 CompileState::BottomColorRun => {
-                    while Self::compile_needs_color(slab.end as i32, &mut neighbor_scanners, z) {
+                    while Self::compile_needs_color(slab, &mut neighbor_scanners, z) {
                         Self::compile_write_color(
                             new_column,
                             &mut cursor,
@@ -525,7 +530,7 @@ impl VxlCompiledRLE {
                         z += 1;
 
                         if z >= slab.end as i32 {
-                            state = CompileState::FinishSlab;
+                            state = CompileState::FinishSpan;
                             continue 'compile;
                         }
                     }
@@ -560,7 +565,7 @@ impl VxlCompiledRLE {
 
                     state = CompileState::Unexposed;
                 }
-                CompileState::FinishSlab => {
+                CompileState::FinishSpan => {
                     if slab.end as i32 >= MAXZDIM as i32 {
                         state = CompileState::Exit;
                         continue 'compile;
@@ -631,13 +636,17 @@ impl VxlCompiledRLE {
         } else {
             (*cursor - *header_cursor) as u8
         };
+
         *write = header;
-        // Set next header position
-        *header_cursor = *cursor;
+
         // Set cursor position past it so colors start after this
-        *cursor += 1;
-        // HCCCCH
-        //      |^
+        if !column_end {
+            // Set next header position
+            *header_cursor = *cursor;
+            *cursor += 1;
+            // HCCCCH
+            //      |^
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -665,18 +674,16 @@ impl VxlCompiledRLE {
     }
 
     fn compile_needs_color(
-        slab_end: i32,
+        slab: &VxlSlab,
         neighbor_scanners: &mut [Option<VxlSlabScanner<'_>>; 4],
         z: i32,
     ) -> bool {
-        // Top isn't considered because the first voxel in the run will always need a color
-        // and every voxel after that will always be covered on the top
-        // It's functionally not a factor
+        let top_exposed = z == slab.start as i32;
 
         let bottom_exposed = if (z as usize) == (MAXZDIM - 1) {
             false
         } else {
-            z == slab_end - 1
+            z == slab.end as i32 - 1
         };
 
         let side_exposed = neighbor_scanners.iter_mut().any(|o| {
@@ -686,7 +693,7 @@ impl VxlCompiledRLE {
             })
         });
 
-        bottom_exposed || side_exposed
+        top_exposed || bottom_exposed || side_exposed
     }
 
     fn compile_next_possible_surface_z(

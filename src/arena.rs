@@ -132,7 +132,7 @@ impl VxlArena {
     }
 
     pub fn used_bytes_count(&self) -> usize {
-        self.used.count_ones()* VXL_WORD_SIZE
+        self.used.count_ones() * VXL_WORD_SIZE
     }
 
     pub fn free_bytes_count(&self) -> usize {

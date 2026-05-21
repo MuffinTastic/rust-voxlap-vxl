@@ -1,8 +1,6 @@
-use std::ops::Range;
-
-use crate::{MAX_VERTICAL_STACK, MAXZDIM, VSID, VxlColorSet, VxlDirection, compiled::VxlCompiledRLE};
-
-pub type VxlSlabNeighbors<'c> = [(i32, i32, Option<&'c VxlSlabColumn>); 4];
+use crate::{
+    MAX_VERTICAL_STACK, MAXZDIM, VSID, VxlColorSet, VxlDirection, compiled::VxlCompiledRLE,
+};
 
 /// Rolling cache of edited voxel columns
 ///
@@ -32,15 +30,15 @@ impl VxlSlabCache {
         color_set: &'c VxlColorSet,
     ) -> VxlSlabCacheCtx<'c, T> {
         x_start = x_start.max(0);
-        x_end = x_end.min(VSID as i32);
+        x_end = x_end.min(VSID as i32 - 1);
         y_start = y_start.max(0);
-        y_end = y_end.min(VSID as i32);
+        y_end = y_end.min(VSID as i32 - 1);
 
         let flush_x_start = i32::max(0, x_start - 1);
-        let flush_x_end = i32::min(VSID as i32, x_end + 1);
+        let flush_x_end = i32::min(VSID as i32 - 1, x_end + 1);
 
         let support_x_start = i32::max(0, flush_x_start - 1);
-        let support_x_end = i32::min(VSID as i32, flush_x_end + 1);
+        let support_x_end = i32::min(VSID as i32 - 1, flush_x_end + 1);
 
         let mut ctx = VxlSlabCacheCtx {
             columns: self.columns.as_mut_slice(),
@@ -184,7 +182,7 @@ impl<'c, T: VxlRLETarget> VxlSlabCacheCtx<'c, T> {
 
     fn init(&mut self) {
         for i in (self.support_x_start as usize * VxlSlabCache::WIDTH)
-            ..=(self.support_x_end as usize * VxlSlabCache::WIDTH)
+            ..(self.support_x_end as usize * VxlSlabCache::WIDTH)
         {
             self.columns[i] = None;
         }
@@ -248,7 +246,7 @@ impl<'c, T: VxlRLETarget> VxlSlabCacheCtx<'c, T> {
 
         for flush_x in self.flush_x_start..=self.flush_x_end {
             let i = Self::get_index_y(self.base_slot, self.current_y, flush_x, flush_y)
-                .expect("VxlSlabCacheCtx current row flush OOB");
+                .unwrap_or_else(|| panic!("VxlSlabCacheCtx current row flush OOB, flush_x {flush_x} flush_x_start {} flush_x_end {} flush_y {flush_y} current_y {}", self.flush_x_start, self.flush_x_end, self.current_y));
 
             let should_flush = self.columns[i]
                 .as_ref()
@@ -350,11 +348,15 @@ pub(crate) struct VxlSlabColumn {
 
 impl VxlSlabColumn {
     pub(crate) fn empty(priority: VxlSlabColumnPriority) -> Self {
-        VxlSlabColumn {
+        let mut column = VxlSlabColumn {
             len: 0,
             priority,
             slabs: [Default::default(); _],
-        }
+        };
+
+        column.insert(VxlSlab { start: 63, end: 64 });
+
+        column
     }
 
     pub(crate) fn new(priority: VxlSlabColumnPriority, slabs: &[VxlSlab]) -> Self {
@@ -368,7 +370,7 @@ impl VxlSlabColumn {
     }
 
     fn reset(&mut self) {
-        self.len = 0;
+        *self = Self::empty(self.priority);
     }
 
     pub fn len(&self) -> usize {
@@ -390,6 +392,10 @@ impl VxlSlabColumn {
     pub fn insert(&mut self, mut slab: VxlSlab) {
         if slab.start >= slab.end {
             return;
+        }
+
+        if slab.end as usize > MAXZDIM {
+            slab.end = MAXZDIM as u8;
         }
 
         let mut i = 0;
@@ -431,9 +437,13 @@ impl VxlSlabColumn {
         self.len += 1;
     }
 
-    pub fn remove(&mut self, slab: VxlSlab) {
+    pub fn remove(&mut self, mut slab: VxlSlab) {
         if slab.start >= slab.end {
             return;
+        }
+
+        if slab.end as usize >= MAXZDIM {
+            slab.end = MAXZDIM as u8 - 1;
         }
 
         let mut i = 0;
@@ -624,7 +634,7 @@ impl<'c> VxlSlabScanner<'c> {
 mod tests {
     use crate::VxlColor;
 
-use super::*;
+    use super::*;
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct RecompileCall {
@@ -668,7 +678,7 @@ use super::*;
             y: i32,
             slab_column: &VxlSlabColumn,
             slab_neighbors: [Option<&VxlSlabColumn>; 4],
-            _color_set: &VxlColorSet
+            _color_set: &VxlColorSet,
         ) {
             self.recompile_calls.push(RecompileCall {
                 x,
@@ -754,5 +764,4 @@ use super::*;
             assert_eq!(slab_snapshot(column), vec![(10, 12)]);
         }
     }
-
 }

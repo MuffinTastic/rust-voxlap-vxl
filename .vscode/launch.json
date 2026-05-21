@@ -1,0 +1,21 @@
+{
+    // GDB launch config for the workspace example crate.
+    // Build first with: cargo build -p example
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "Debug example: mapgen",
+            "type": "gdb",
+            "request": "launch",
+            "target": "${workspaceFolder}/target/debug/example",
+            "cwd": "${workspaceFolder}/example",
+            "arguments": "mapgen",
+            "valuesFormatting": "parseText",
+            "autorun": [
+                "break rust_panic",
+                "break core::panicking::panic_fmt",
+                "break std::panicking::begin_panic"
+            ]
+        }
+    ]
+}
