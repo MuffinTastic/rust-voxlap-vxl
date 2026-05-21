@@ -108,9 +108,9 @@ impl VxlMapBuilder {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(C, packed)]
-struct VxlColor {
+pub struct VxlColor {
     b: u8,
     g: u8,
     r: u8,
@@ -125,6 +125,16 @@ impl VxlColor {
         assert!(std::mem::size_of::<Self>() == std::mem::size_of::<VxlData>());
         assert!(std::mem::align_of::<Self>() <= std::mem::align_of::<VxlData>());
     };
+
+    pub fn new(r: u8, g: u8, b: u8, shade: u8) -> Self {
+        VxlColor { b, g, r, shade }
+    }
+}
+
+impl From<VxlColor> for arena::VxlData {
+    fn from(value: VxlColor) -> Self {
+        bytemuck::cast(value)
+    }
 }
 
 unsafe impl bytemuck::Pod for VxlColor {}
@@ -136,14 +146,14 @@ unsafe impl bytemuck::Zeroable for VxlColor {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum VxlState {
+pub enum VxlState {
     Air,
     Unexposed,
     Color(VxlColor),
 }
 
 #[derive(Debug, Clone, Copy)]
-enum VxlSet {
+pub enum VxlSet {
     Air,
     ColorFunc,
     Color(VxlColor),
@@ -151,7 +161,7 @@ enum VxlSet {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
-enum VxlDirection {
+pub enum VxlDirection {
     North = 0,
     South,
     West,
@@ -159,14 +169,14 @@ enum VxlDirection {
 }
 
 impl VxlDirection {
-    const ARRAY: [VxlDirection; 4] = [
+    pub const ARRAY: [VxlDirection; 4] = [
         Self::North,
         Self::South,
         Self::West,
         Self::East,
     ];
 
-    fn from_offset(x: i32, y: i32) -> Option<Self> {
+    pub fn from_offset(x: i32, y: i32) -> Option<Self> {
         match (x, y) {
             (0, -1) => Some(Self::North),
             (0, 1) => Some(Self::South),

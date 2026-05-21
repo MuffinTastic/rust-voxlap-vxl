@@ -8,5 +8,5 @@ authors = ["MuffinTastic <contact@muffintastic.dev>"]
 bitvec = "1.0.1"
 boxarray = "1.3.2"
 bytemuck = "1.25.0"
-packbits = "0.1.1"
+packbits = { git = "https://github.com/CoderThomasB/packbits.git", rev = "4d2a8c1" }
 smallvec = "1.15.1"

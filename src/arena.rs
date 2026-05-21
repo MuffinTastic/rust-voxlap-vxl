@@ -230,4 +230,15 @@ impl VxlArena {
 
         self.used[src_data.len()..].fill(false);
     }
+
+    pub fn clear(&mut self) {
+        self.used.fill(false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    
 }

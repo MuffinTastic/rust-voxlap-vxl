@@ -179,7 +179,7 @@ impl<'c> VxlSlabCacheCtx<'c> {
                 // Unloaded, load it
 
                 // Init in-place
-                self.columns[i] = Some(VxlSlabColumn::new(priority));
+                self.columns[i] = Some(VxlSlabColumn::empty(priority));
                 let column = self.columns[i].as_mut().unwrap();
 
                 self.compiled.populate_slabs(x, y, column);
@@ -317,12 +317,22 @@ pub(crate) struct VxlSlabColumn {
 }
 
 impl VxlSlabColumn {
-    fn new(priority: VxlSlabColumnPriority) -> VxlSlabColumn {
+    pub(crate) fn empty(priority: VxlSlabColumnPriority) -> Self {
         VxlSlabColumn {
             len: 0,
             priority,
             slabs: [Default::default(); _],
         }
+    }
+
+    pub(crate) fn new(priority: VxlSlabColumnPriority, slabs: &[VxlSlab]) -> Self {
+        let mut column = Self::empty(priority);
+
+        for slab in slabs {
+            column.insert(*slab);
+        }
+
+        column
     }
 
     fn reset(&mut self) {
@@ -343,21 +353,6 @@ impl VxlSlabColumn {
 
     fn set_priority(&mut self, priority: VxlSlabColumnPriority) {
         self.priority = priority;
-    }
-
-    /// For use from VxlCompiledRLE, for quickly generating slabs from compiled RLE columns.
-    pub fn append_raw(&mut self, slab: VxlSlab) {
-        if slab.start >= slab.end {
-            return;
-        }
-
-        debug_assert!(
-            self.len < self.slabs.len(),
-            "VxlSlabColumn overflow in append_raw"
-        );
-
-        self.slabs[self.len] = slab;
-        self.len += 1;
     }
 
     pub fn insert(&mut self, mut slab: VxlSlab) {
@@ -529,7 +524,7 @@ impl VxlSlabColumn {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
-enum VxlSlabColumnPriority {
+pub(crate) enum VxlSlabColumnPriority {
     // Sorted in order of priority
     Support = 0, // read-only, clean
     Neighbor,    // dirty
@@ -591,4 +586,11 @@ impl<'c> VxlSlabScanner<'c> {
             slabs.get(self.cursor + 1).map(|s| s.start as i32)
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+
 }
