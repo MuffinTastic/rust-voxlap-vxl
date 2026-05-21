@@ -487,6 +487,30 @@ impl VxlSlabColumn {
             }
         }
     }
+
+    pub fn is_z_solid_cursor(
+        &self,
+        cursor: &mut usize,
+        z: u8,
+    ) -> bool {
+        while *cursor < self.len && self.slabs[*cursor].end <= z {
+            *cursor += 1;
+        }
+
+        if *cursor == self.len {
+            return false;
+        }
+
+        let slab = &self.slabs[*cursor];
+        (slab.start..slab.end).contains(&z)
+    }
+
+    pub fn is_z_solid(&self, z: i32) -> bool {
+        if !(0..MAXZDIM as i32).contains(&z) { return false;}
+
+        let mut cursor = 0;
+        self.is_z_solid_cursor(&mut cursor, z as u8)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

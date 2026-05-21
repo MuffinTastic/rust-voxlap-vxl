@@ -27,17 +27,17 @@ impl VxlCompiledRLE {
         y as usize * VSID + x as usize
     }
 
-    fn column(&self, x: i32, y: i32) -> &VxlDataSlice {
+    fn column_data(&self, x: i32, y: i32) -> &VxlDataSlice {
         let column_range = self.columns[Self::get_index(x, y)];
         &self.arena.data()[column_range.unpack()]
     }
 
     pub fn is_voxel_solid(&self, x: i32, y: i32, z: i32) -> bool {
-        if x < 0 || y < 0 || x as usize >= VSID || y as usize >= VSID {
+        if !(0..VSID as i32).contains(&x) || !(0..VSID as i32).contains(&y) {
             return false;
         }
 
-        let column = self.column(x, y);
+        let column = self.column_data(x, y);
         let mut cursor = 0;
 
         loop {
@@ -62,12 +62,7 @@ impl VxlCompiledRLE {
 
     /// z_range is [z0, z1] - inclusive
     pub fn any_voxel_solid(&self, x: i32, y: i32, z_range: RangeInclusive<i32>) -> bool {
-        if x < 0
-            || y < 0
-            || x as usize >= VSID
-            || y as usize >= VSID
-            || *z_range.end() < 0
-        {
+        if !(0..VSID as i32).contains(&x) || !(0..VSID as i32).contains(&y) || *z_range.end() < 0 {
             return false;
         }
 
@@ -75,13 +70,15 @@ impl VxlCompiledRLE {
             return true;
         }
 
-        let column = self.column(x, y);
+        
+
+        let column = self.column_data(x, y);
         let mut cursor = 0;
 
         loop {
             let span = VxlCompiledSpan::new(&column[cursor..]);
 
-            if *z_range.end() < span.top_colors.start as i32 {
+            if *z_range.end() < span.solid_start() as i32 {
                 return false;
             }
 
@@ -99,10 +96,8 @@ impl VxlCompiledRLE {
 
     /// z_range is [z0, z1] - inclusive
     pub fn any_voxel_empty(&self, x: i32, y: i32, z_range: RangeInclusive<i32>) -> bool {
-        if x < 0
-            || y < 0
-            || x as usize >= VSID
-            || y as usize >= VSID
+        if !(0..VSID as i32).contains(&x)
+            || !(0..VSID as i32).contains(&y)
             || *z_range.end() >= MAXZDIM as i32
         {
             return true;
@@ -112,7 +107,7 @@ impl VxlCompiledRLE {
             return false;
         }
 
-        let column = self.column(x, y);
+        let column = self.column_data(x, y);
         let mut cursor = 0;
 
         loop {
@@ -136,18 +131,18 @@ impl VxlCompiledRLE {
     }
 
     pub fn get_floor_z(&self, x: i32, y: i32, z: i32) -> i32 {
-        if x < 0 || y < 0 || x as usize >= VSID || y as usize >= VSID || z >= MAXZDIM as i32 {
+        if !(0..VSID as i32).contains(&x) || !(0..VSID as i32).contains(&y) || z >= MAXZDIM as i32 {
             return z;
         }
 
-        let column = self.column(x, y);
+        let column = self.column_data(x, y);
         let mut cursor = 0;
 
         loop {
             let span = VxlCompiledSpan::new(&column[cursor..]);
 
-            if z <= span.top_colors.start as i32 {
-                return span.top_colors.start as i32;
+            if z <= span.solid_start() as i32 {
+                return span.solid_start() as i32;
             }
 
             if span.header.is_last_span() {
@@ -165,27 +160,28 @@ impl VxlCompiledRLE {
     }
 
     pub fn get_voxel(&self, x: i32, y: i32, z: i32) -> VxlState {
-        if x < 0 || y < 0 || x as usize >= VSID || y as usize >= VSID || z < 0 {
+        if !(0..VSID as i32).contains(&x) || !(0..VSID as i32).contains(&y) {
             return VxlState::Air;
         }
 
-        if z > MAXZDIM as i32 {
+        if z >= MAXZDIM as i32 {
             return VxlState::Unexposed;
         }
 
-        let column = self.column(x, y);
+        let column = self.column_data(x, y);
         let mut cursor = 0;
 
         loop {
             let span = VxlCompiledSpan::new(&column[cursor..]);
 
-            if z <= span.top_colors.end as i32 {
-                if z < span.top_colors.start as i32 {
-                    return VxlState::Air;
+            if let Some(top_colors) = span.top_colors.as_ref()
+                && z <= top_colors.end as i32 {
+                    if z < top_colors.start as i32 {
+                        return VxlState::Air;
+                    }
+    
+                    return VxlState::Color(top_colors.at_z(z as u8));
                 }
-
-                return VxlState::Color(span.top_colors.at_z(z as u8));
-            }
 
             if span.header.is_last_span() {
                 return VxlState::Unexposed;
@@ -206,11 +202,11 @@ impl VxlCompiledRLE {
     }
 
     pub(crate) fn populate_slabs(&self, x: i32, y: i32, slab_column: &mut VxlSlabColumn) {
-        if x < 0 || y < 0 || x as usize >= VSID || y as usize >= VSID {
+        if !(0..VSID as i32).contains(&x) || !(0..VSID as i32).contains(&y) {
             return;
         }
 
-        let compiled_column = self.column(x, y);
+        let compiled_column = self.column_data(x, y);
         let mut cursor = 0;
 
         loop {
@@ -223,9 +219,9 @@ impl VxlCompiledRLE {
 
             if span.header.is_last_span() {
                 break;
-            } else {
-                cursor += span.header.len as usize;
             }
+
+            cursor += span.header.len as usize;
         }
     }
 
@@ -236,6 +232,11 @@ impl VxlCompiledRLE {
         slab_column: &VxlSlabColumn,
         slab_neighbors: [Option<&VxlSlabColumn>; 4],
     ) {
+        assert!(
+            slab_column.len() != 0,
+            "VxlCompiledRLE tried to compile empty slab column"
+        );
+
         let column_index = Self::get_index(x, y);
         let old_column_range = self.columns[column_index];
 
@@ -249,93 +250,156 @@ impl VxlCompiledRLE {
 
             // Grab existing color data
             let mut old_color_runs: ColorRunVec<'_> = SmallVec::new();
-            Self::get_column_color_runs(old_column, &mut old_color_runs);
+            Self::compile_get_column_color_runs(old_column, &mut old_color_runs);
 
             // Avoids doing the old color search from zero every time
-            let mut color_cursor = 0;
-            let mut neighbor_cursors: [usize; 4] = [0; _];
-            let mut last_air = 0;
+            let mut old_color_slab_i = 0;
 
-            let mut new_cursor = 0;
+            let slabs = slab_column.slabs();
 
-            for (slab_index, slab) in slab_column.slabs().iter().enumerate() {
-                let last_span = slab_index == slab_column.len() - 1;
+            let mut z = slabs[0].start as i32;
 
-                let header_data_pos = new_cursor;
-                let color_data_start_pos = header_data_pos + 1;
-                let mut color_data_cursor = color_data_start_pos;
+            //     let header = VxlCompiledSpanHeader {
+            //         len: if last_span { 0 } else { span_len as u8 },
+            //         top_color_start: slab.start,
+            //         top_color_end: top_color_end_z,
+            //         air_start,
+            //     };
 
-                // Keep track of whether we're writing into a top color run
-                let mut top_colors_active = true;
-                // If a slab is entirely exposed then it will have no bottom color run
-                // Meaning needs_color will always be true and the end z will never get set
-                // So default it to end - 1 (exclusive -> inclusive)
-                let mut top_color_end_z = slab.end - 1;
+            let mut header_cursor = 0;
+            let mut cursor = header_cursor + 1;
 
-                for z in slab.start..slab.end {
-                    let needs_color = {
-                        let exposed_vertically =
-                            z == slab.start || (!last_span && z == slab.end - 1);
+            let write_header = |out: &mut [VxlWord], header_cursor: &mut usize, cursor: &mut usize, mut header: VxlCompiledSpanHeader, column_end: bool| {
+                // Write to header position (which is before the colors we wrote)
+                // HCCCC
+                // |    ^
+                let write: &mut VxlCompiledSpanHeader =
+                    bytemuck::cast_mut(&mut out[*header_cursor]);
+                header.len = if column_end {
+                    0
+                } else {
+                    (*cursor - *header_cursor) as u8
+                };
+                *write = header;
+                // Set next header position
+                *header_cursor = *cursor;
+                // Set cursor position past it so colors start after this
+                *cursor += 1;
+                // HCCCCH
+                //      |^
+            };
 
-                        let exposed_horizontally = VxlDirection::ARRAY.iter().any(|dir| {
-                            let ni = *dir as usize;
-                            let solid = Self::compile_get_neighbor_solid(
-                                &mut neighbor_cursors[ni],
-                                &slab_neighbors[ni],
-                                z,
-                            );
-                            !solid
-                        });
+            let write_color = |out: &mut [VxlWord], cursor: &mut usize, color: VxlColor| {
+                let write: &mut VxlColor = bytemuck::cast_mut(&mut out[*cursor]);
+                *write = color;
+                *cursor += 1;
+            };
 
-                        exposed_vertically || exposed_horizontally
-                    };
+            let mut slab_iter = slab_column.slabs().iter();
 
-                    if needs_color {
-                        // Preserve the old color, or insert a new one if there is none
-                        let old_color =
-                            Self::compile_get_old_color(&mut color_cursor, &old_color_runs, z);
-                        let color = old_color.unwrap_or(VxlColor {
-                            // TODO: PLACEHOLDER
+            let mut slab = slab_iter
+                .next()
+                .expect("VxlCompiledRLE no slabs in column to compile");
+
+            const UNKNOWN: u8 = 0;
+
+            // We don't know the length of the span until we're done, so we store this work-in-progress header data
+            let mut unfinished_header = VxlCompiledSpanHeader {
+                len: UNKNOWN,
+                top_color_start: z as u8,
+                top_color_end: slab.end - 1,
+                air_start: 0,
+            };
+
+            'column: loop {
+                let mut was_top_span = true;
+
+                'span: loop {
+                    // Only write colors for surface voxels
+                    while Self::compile_is_surface(slab_column, &slab_neighbors, z) {
+                        let color =
+                            Self::compile_get_old_color(&mut old_color_slab_i, &old_color_runs, z);
+                        let color = color.unwrap_or(VxlColor { // PLACEHOLDER - will call a function later
                             b: 255,
                             g: 0,
                             r: 255,
                             shade: 0x80,
                         });
 
-                        // Structured like this to make absolute sure we're not doing partial writes (or writing the wrong type...)
-                        let write: &mut VxlColor =
-                            bytemuck::cast_mut(&mut new_column[color_data_cursor]);
-                        *write = color;
+                        write_color(&mut new_column, &mut cursor, color);
+                        z += 1;
 
-                        color_data_cursor += 1;
-                    } else if top_colors_active {
-                        // If a color isn't needed anymore at any point then we've reached the unexposed interior
-                        // Which could be inside a floating mass or in the last span
-                        // End the top color run
-                        top_colors_active = false;
-                        top_color_end_z = z - 1;
+                        if z >= slab.end as i32 {
+                            break 'span;
+                        }
+                    }
+
+                    // We've reached an unexposed region, figure out how to handle it
+                    if was_top_span {
+                        // This is the 'normal' situation
+                        // - = AIR   S = SURFACE   U = UNEXPOSED
+                        // ---SUUU         or         ---SUUUS--
+                        //     ^                          ^
+                        was_top_span = false;
+                        unfinished_header.top_color_end = z as u8 - 1;
+                    } else {
+                        // This is a situation where we have a stack of spans with no air gaps
+                        // - = AIR   S = SURFACE   U = UNEXPOSED
+                        // ---SUUSUU       or         ---SUUSUUS-
+                        //        ^                          ^
+                        // It needs special treatment
+
+                        // Finish the previous span and start a new one
+                        write_header(&mut new_column, &mut header_cursor, &mut cursor, unfinished_header, false);
+
+                        // Prime new header data
+                        // if end == start - 1, then length = (end - start + 1) = 0
+                        // so this span has no top color run
+                        unfinished_header = VxlCompiledSpanHeader {
+                            len: UNKNOWN,
+                            top_color_start: z as u8,
+                            top_color_end: z as u8 - 1,
+                            air_start: z as u8,
+                        };
+                    }
+
+                    // Skip past all the unexposed voxels
+                    while !Self::compile_is_surface(slab_column, &slab_neighbors, z) {
+                        z += 1;
+
+                        if z >= MAXZDIM as i32 {
+                            // We reached the bottom of the map and there were no more colors to write, finish the column
+                            break 'column;
+                        }
                     }
                 }
 
-                let span_len = color_data_cursor - header_data_pos;
+                if slab.end as i32 >= MAXZDIM as i32 {
+                    break 'column;
+                }
 
-                let header = VxlCompiledSpanHeader {
-                    len: if last_span { 0 } else { span_len as u8 },
-                    top_color_start: slab.start,
-                    top_color_end: top_color_end_z,
-                    air_start: last_air,
+                let last_slab = match slab_iter.next() {
+                    Some(new_slab) => {
+                        let last_slab = slab;
+                        slab = new_slab;
+                        last_slab
+                    },
+                    None => break 'column,
                 };
 
-                last_air = slab.end;
+                write_header(&mut new_column, &mut header_cursor, &mut cursor, unfinished_header, false);
 
-                let write: &mut VxlCompiledSpanHeader =
-                    bytemuck::cast_mut(&mut new_column[header_data_pos]);
-                *write = header;
-
-                new_cursor += span_len;
+                unfinished_header = VxlCompiledSpanHeader {
+                    len: UNKNOWN,
+                    top_color_start: slab.start,
+                    top_color_end: slab.end - 1,
+                    air_start: last_slab.end,
+                };
             }
 
-            new_cursor
+            write_header(&mut new_column, &mut header_cursor, &mut cursor, unfinished_header, true);
+
+            cursor
         };
 
         let new_column_range = self
@@ -345,36 +409,39 @@ impl VxlCompiledRLE {
         self.columns[column_index] = new_column_range.into();
     }
 
-    fn compile_get_neighbor_solid(
-        cursor: &mut usize,
-        neighbor: &Option<&VxlSlabColumn>,
-        z: u8,
+    fn compile_is_surface(
+        slab_column: &VxlSlabColumn,
+        slab_neighbors: &[Option<&VxlSlabColumn>; 4],
+        z: i32,
     ) -> bool {
-        let Some(slab_column) = neighbor.as_ref() else {
-            // If the slab cache couldn't get a neighbor it's because it was out of bounds
-            // We treat OOB columns as solid for neighbor solidity checks
-            return true;
+        let top_covered = if z == 0 {
+            false
+        } else {
+            slab_column.is_z_solid(z - 1)
+        };
+        let bottom_covered = if (z as usize) == (MAXZDIM - 1) {
+            true
+        } else {
+            slab_column.is_z_solid(z + 1)
         };
 
-        let slabs = slab_column.slabs();
+        let all_sides_covered = VxlDirection::ARRAY.iter().all(|dir| {
+            let neighbor = &slab_neighbors[*dir as usize];
+            let solid = neighbor.map(|n| n.is_z_solid(z));
+            // If the cache couldn't retrieve a column it's probably because it's out of the map bounds
+            // We treat those as solid
+            solid.unwrap_or(true)
+        });
 
-        while *cursor < slabs.len() && slabs[*cursor].end <= z {
-            *cursor += 1;
-        }
-
-        if *cursor == slabs.len() {
-            return false;
-        }
-
-        slabs[*cursor].start <= z && z < slabs[*cursor].end
+        !top_covered || !bottom_covered || !all_sides_covered
     }
 
     fn compile_get_old_color(
         cursor: &mut usize,
         color_runs: &ColorRunVec,
-        z: u8,
+        z: i32,
     ) -> Option<VxlColor> {
-        while *cursor < color_runs.len() && color_runs[*cursor].end < z {
+        while *cursor < color_runs.len() && (color_runs[*cursor].end as i32) < z {
             *cursor += 1;
         }
 
@@ -382,20 +449,25 @@ impl VxlCompiledRLE {
             return None;
         }
 
-        if color_runs[*cursor].start <= z && z <= color_runs[*cursor].end {
-            Some(color_runs[*cursor].at_z(z))
+        if color_runs[*cursor].start as i32 <= z && z <= color_runs[*cursor].end as i32 {
+            Some(color_runs[*cursor].at_z(z as u8))
         } else {
             None
         }
     }
 
-    fn get_column_color_runs<'d>(column: &'d VxlDataSlice, color_runs: &mut ColorRunVec<'d>) {
+    fn compile_get_column_color_runs<'d>(
+        column: &'d VxlDataSlice,
+        color_runs: &mut ColorRunVec<'d>,
+    ) {
         let mut cursor = 0;
 
         loop {
             let span = VxlCompiledSpan::new(&column[cursor..]);
 
-            color_runs.push(span.top_colors);
+            if let Some(top_colors) = span.top_colors {
+                color_runs.push(top_colors);
+            }
 
             if span.header.is_last_span() {
                 break;
@@ -411,7 +483,7 @@ impl VxlCompiledRLE {
 #[derive(Debug)]
 struct VxlCompiledSpan<'d> {
     header: &'d VxlCompiledSpanHeader,
-    top_colors: VxlCompiledColorRun<'d>,
+    top_colors: Option<VxlCompiledColorRun<'d>>,
     bottom_colors: Option<VxlCompiledColorRun<'d>>,
 }
 
@@ -425,31 +497,35 @@ impl<'d> VxlCompiledSpan<'d> {
 
         let top_color_data_end = COLOR_DATA_START + header.top_color_len() as usize;
 
-        let top_colors = VxlCompiledColorRun {
-            start: header.top_color_start,
-            end: header.top_color_end,
-            colors: bytemuck::cast_slice(&data[COLOR_DATA_START..top_color_data_end]),
+        let has_top_colors = header.top_color_len() != 0;
+        let has_bottom_colors = !header.is_last_span() && header.bottom_color_len() != 0;
+
+        let top_colors = match has_top_colors {
+            true => Some(VxlCompiledColorRun {
+                start: header.top_color_start,
+                end: header.top_color_end,
+                colors: bytemuck::cast_slice(&data[COLOR_DATA_START..top_color_data_end]),
+            }),
+            false => None,
         };
 
-        let bottom_colors = match header.is_last_span() {
-            true => None,
-            false => {
+        let bottom_colors = match has_bottom_colors {
+            true => {
                 let bottom_color_len = header.bottom_color_len();
 
                 // To find the bottom color start and end z coords we need to read the next header
                 let next_header: &VxlCompiledSpanHeader =
                     bytemuck::cast_ref(&data[header.len as usize]);
 
-                let bottom_colors = VxlCompiledColorRun {
+                Some(VxlCompiledColorRun {
                     start: next_header.air_start - bottom_color_len,
                     end: next_header.air_start - 1,
                     colors: bytemuck::cast_slice(
                         &data[top_color_data_end..top_color_data_end + bottom_color_len as usize],
                     ),
-                };
-
-                Some(bottom_colors)
+                })
             }
+            false => None,
         };
 
         Self {
@@ -460,7 +536,10 @@ impl<'d> VxlCompiledSpan<'d> {
     }
 
     fn solid_start(&self) -> u8 {
-        self.top_colors.start
+        // If there's a top color run, this is the start of the solid region, plain and simple
+        // If there's no top color run, this is still the start of the solid region, because of how
+        // spans without top color runs are encoded. See recompile_column
+        self.header.top_color_start
     }
 
     fn solid_end(&self) -> u8 {
@@ -520,7 +599,11 @@ impl VxlCompiledSpanHeader {
     }
 
     fn top_color_len(&self) -> u8 {
-        self.top_color_end - self.top_color_start + 1
+        if self.top_color_end < self.top_color_start {
+            0
+        } else {
+            self.top_color_end - self.top_color_start + 1
+        }
     }
 
     fn bottom_color_len(&self) -> u8 {

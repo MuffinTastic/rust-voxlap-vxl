@@ -95,9 +95,22 @@ impl VxlArena {
 
         let mut range = None;
 
-        'search: for _wraps in 0..2 {
+        // Suppose we start in the middle of the arena when it has a lot of fragmentation like so:
+        //    ..xxxxx....xxxx..xx..x.xx.xxxx.xx.x.
+        //                          ^
+        // and we want to allocate a small span like xxx. It's going to reach the end even though there's open space.
+        // To handle this we simply search to the end, wrap, then search again:
+        // 1) ..xxxxx....xxxx..xx..x.xx.xxxx.xx.x.
+        //                                       ^
+        // 2) ..xxxxx....xxxx..xx..x.xx.xxxx.xx.x.
+        //    ^
+        // 3) ..xxxxx!!!.xxxx..xx..x.xx.xxxx.xx.x.
+        //          !^!
+        // We only wrap once, because if it fails after a single wrap there's really no space left.
+        // To achieve this wrap we run the search pass twice, which means we need a range of 0..2
+        'search: for _pass in 0..2 {
             'candidate_pass: for sample_pos in
-                (self.next_alloc_start..VXL_ARENA_WORDS).step_by(span_len)
+                (self.next_alloc_start..self.data.len()).step_by(span_len)
             {
                 if self.used[sample_pos] {
                     continue;
@@ -122,7 +135,8 @@ impl VxlArena {
 
                 let candidate_end = candidate_start + span_len;
 
-                if candidate_end > VXL_ARENA_WORDS {
+                if candidate_end > self.data.len() {
+                    self.next_alloc_start = 0;
                     break 'candidate_pass;
                 }
 
@@ -137,9 +151,10 @@ impl VxlArena {
                 // We have space!
                 range = Some(candidate_start..candidate_end);
 
-                self.next_alloc_start = candidate_end;
-                if self.next_alloc_start >= VXL_ARENA_WORDS {
+                if candidate_end == self.data.len() {
                     self.next_alloc_start = 0;
+                } else {
+                    self.next_alloc_start = candidate_end;
                 }
 
                 break 'search;
@@ -148,7 +163,7 @@ impl VxlArena {
             self.next_alloc_start = 0;
         }
 
-        let range = range.expect("alloc wrapped twice - vxl arena full");
+        let range = range.expect("alloc couldn't find space after wrap - vxl arena full");
         debug_assert_eq!(span_len, range.len());
 
         self.used[range.clone()].fill(true);
@@ -172,7 +187,9 @@ impl VxlArena {
 
     pub fn populate_raw(&mut self, raw_data: &[u8]) {
         assert!(
-            raw_data.len().is_multiple_of(std::mem::size_of::<VxlWord>()),
+            raw_data
+                .len()
+                .is_multiple_of(std::mem::size_of::<VxlWord>()),
             "tried to populate vxl arena with partial word data"
         );
 
